@@ -18,12 +18,7 @@ import time
 
 import httpx
 
-try:
-    from astrbot.api import logger
-except Exception:  # 离线测试或框架未就绪时降级为标准 logging
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_minimax_provider.media_models")
+from astrbot.api import logger
 
 # H3 视频区域能力表由 mmx 子包提供；若该模块尚未就绪（另一路正在复制），
 # 降级为不做区域过滤，保证 auto 选择仍可用。

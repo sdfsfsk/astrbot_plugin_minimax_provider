@@ -2,7 +2,7 @@ name: astrbot_plugin_minimax_provider
 display_name: MiniMax 统一账号接入
 short_desc: 用 MiniMax 账号登录态驱动 AstrBot 对话、生图、视频与搜索
 desc: MiniMax 统一账号接入插件，支持 OAuth 设备码登录、minimax_account 对话供应商、生图/改图/视频/改视频/联网搜索/额度查询全部 LLM 工具化、签到积分、推理档位调整、在线模型自动发现（不受插件版本限制）、多 Key 池轮换与可选代理
-version: v1.3.0
+version: v1.3.1
 author: Matsuko
 repo: "https://github.com/sdfsfsk/astrbot_plugin_minimax_provider"
 astrbot_version: ">=4.30.0"
