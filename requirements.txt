@@ -1,0 +1,4 @@
+httpx>=0.27
+anthropic>=0.40
+filelock>=3.12
+pywin32>=306; sys_platform == "win32"

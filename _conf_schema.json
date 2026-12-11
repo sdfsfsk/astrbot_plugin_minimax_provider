@@ -1,0 +1,110 @@
+{
+  "api_key": {
+    "description": "MiniMax 开放平台 API Key（可多个）",
+    "type": "list",
+    "hint": "可留空：/minimax_login 登录账号后会自动获取开放平台 API Key 并按登录区域切换地址。手动填写多个 Key 时与登录获取的 Key 合并去重，按剩余额度自动轮换；某个 Key 额度耗尽或鉴权失败时自动停用并切换。",
+    "default": []
+  },
+  "region": {
+    "description": "默认服务区域",
+    "type": "string",
+    "hint": "未登录时开放平台请求使用的区域。登录后自动跟随登录账号的区域（国内站 cn / 国际站 global），此设置仅作兜底。",
+    "options": ["cn", "global"],
+    "labels": ["国内站（api.minimaxi.com）", "国际站（api.minimax.io）"],
+    "default": "cn"
+  },
+  "proxy": {
+    "description": "HTTP 代理（可选）",
+    "type": "string",
+    "hint": "留空直连。填写后 OAuth 登录、对话供应商、生图/视频下载、联网搜索、额度查询与在线模型目录全部走该代理。示例：http://127.0.0.1:10808 或 http://127.0.0.1:7890。修改后需重载插件生效。",
+    "default": ""
+  },
+  "base_url": {
+    "description": "开放平台地址覆盖（可选）",
+    "type": "string",
+    "hint": "留空按区域自动选择官方地址。一般无需填写；填写后优先于登录区域地址。",
+    "default": ""
+  },
+  "timeout": {
+    "description": "开放平台请求超时（秒）",
+    "type": "int",
+    "hint": "生图/视频提交、搜索、额度等 HTTP 请求的超时时间。",
+    "default": 300
+  },
+  "thinking_effort": {
+    "description": "MiniMax 推理档位",
+    "type": "string",
+    "hint": "控制 M4 等模型的思考深度，也可用 /minimax_effort 指令实时调整（下一请求生效）。default 跟随官方目录的默认策略；档位越高思考越深、额度消耗越大。",
+    "options": ["default", "low", "medium", "high", "xhigh", "max"],
+    "labels": ["默认（跟随官方）", "低", "中", "高", "超高", "最高"],
+    "default": "default"
+  },
+  "auto_signin": {
+    "description": "自动签到",
+    "type": "bool",
+    "hint": "开启后每 30 分钟巡检一次，自动领取当日签到积分（上游按天幂等，不会重复叠加）。需已登录账号。",
+    "default": false
+  },
+  "auto_create_provider_source": {
+    "description": "自动创建提供商源",
+    "type": "bool",
+    "hint": "开启后登录时自动在 AstrBot「模型供应商」页写入 minimax_account 提供商源与默认模型条目（只补缺，不覆盖用户修改）。关闭后需手动在 WebUI 新增 minimax_account 类型供应商。",
+    "default": true
+  },
+  "allow_astrbot_temp_dir": {
+    "description": "允许读取 AstrBot 临时目录",
+    "type": "bool",
+    "hint": "开启后 LLM 工具与直接指令可读取 AstrBot 临时目录中的聊天图片（用于图生图、首尾帧、主体参考）。关闭可收紧文件访问范围。",
+    "default": true
+  },
+  "video_poll_interval": {
+    "description": "视频轮询间隔（秒）",
+    "type": "int",
+    "hint": "后台等待视频生成时的查询间隔。",
+    "default": 5
+  },
+  "video_timeout": {
+    "description": "视频等待超时（秒）",
+    "type": "int",
+    "hint": "超过该时间仍未完成则提示超时，任务仍在云端继续，可用 LLM 工具继续等待或查询。",
+    "default": 600
+  },
+  "image_model": {
+    "description": "图片生成模型",
+    "type": "string",
+    "hint": "默认 auto：在线读取 MiniMax 官方文档页的图片模型目录，自动选用最新旗舰（当前为 MiniMax-H3-Image 系列），缓存 6 小时，失败自动回退。也可手动填 MiniMax-H3-Image、image-01 等模型 ID 固定使用。指令 /minimax_image_model 可查看、切换和刷新目录。",
+    "default": "auto"
+  },
+  "video_model": {
+    "description": "视频生成模型",
+    "type": "string",
+    "hint": "默认 auto：在线读取官方视频模型目录并按登录区域过滤 H3 能力，自动选用最新可用模型（当前为 MiniMax-H3 系列），缓存 6 小时。也可手动填 MiniMax-H3、MiniMax-Hailuo-2.3 等模型 ID。指令 /minimax_video_model 可查看、切换和刷新。",
+    "default": "auto"
+  },
+  "video_sef_model": {
+    "description": "首尾帧视频默认模型",
+    "type": "string",
+    "hint": "同时提供首帧+尾帧时使用的模型。留空自动跟随 video_model 的解析结果（最新 H3 支持首尾帧）。可填固定模型 ID。",
+    "default": ""
+  },
+  "video_subject_model": {
+    "description": "主体参考视频默认模型",
+    "type": "string",
+    "hint": "提供 --subject-image 主体参考图时使用的模型。留空使用 S2V-01（当前官方主体参考模型）。",
+    "default": ""
+  },
+  "image_area": {
+    "description": "图片默认面积档位",
+    "type": "string",
+    "hint": "直接指令生图未指定 --area/--resolution/--width 时使用的默认档位（H3 图片模型）。LLM 工具可自行指定。",
+    "options": ["1K", "2K", "4K"],
+    "labels": ["1K（省额度）", "2K（默认）", "4K（高清）"],
+    "default": "2K"
+  },
+  "image_aspect_ratio": {
+    "description": "图片默认宽高比",
+    "type": "string",
+    "hint": "留空由模型自动决定。可填 16:9、9:16、1:1、4:3、3:4、3:2、2:3、21:9 等。直接指令未指定 --aspect-ratio 时使用。",
+    "default": ""
+  }
+}
