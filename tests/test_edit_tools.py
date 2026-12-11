@@ -27,6 +27,7 @@ from astrbot_plugin_minimax_provider.tools import (
     validate_tool_schema,
 )
 from astrbot_plugin_minimax_provider.tools.image_tools import _apply_image_defaults
+from astrbot_plugin_minimax_provider.tools.result import notify, send_local_outputs
 
 
 @contextmanager
@@ -345,3 +346,147 @@ def test_all_nine_tools_unique_names_and_valid_schemas():
         assert tool.is_background_task is True
     assert _edit_image_tool().parameters["required"] == ["prompt", "referenceImages"]
     assert _edit_video_tool().parameters["required"] == ["prompt"]
+
+
+# ---------- 进度提示与成果直发 ----------
+
+
+class _FakeEvent:
+    """收集 send 调用的离线事件桩。"""
+
+    def __init__(self):
+        self.sent = []
+
+    def plain_result(self, text):
+        return ("plain", text)
+
+    def image_result(self, path):
+        return ("image", path)
+
+    async def send(self, result):
+        self.sent.append(result)
+
+
+async def test_notify_sends_plain_text():
+    event = _FakeEvent()
+    await notify(event, "生成中")
+    assert event.sent == [("plain", "生成中")]
+
+
+async def test_notify_without_event_is_noop():
+    await notify(None, "生成中")
+
+
+async def test_notify_swallows_send_failure():
+    class _BrokenEvent(_FakeEvent):
+        async def send(self, result):
+            raise RuntimeError("发送失败")
+
+    await notify(_BrokenEvent(), "生成中")  # 不应抛出
+
+
+async def test_send_local_outputs_images():
+    event = _FakeEvent()
+    result = json.dumps({"ok": True, "file_paths": ["/tmp/a.png", "/tmp/b.png"]})
+    assert await send_local_outputs(event, result) is True
+    assert event.sent == [("image", "/tmp/a.png"), ("image", "/tmp/b.png")]
+
+
+async def test_send_local_outputs_video_chain():
+    event = _FakeEvent()
+    result = json.dumps({"ok": True, "file_path": "/tmp/v.mp4"})
+    assert await send_local_outputs(event, result, video=True) is True
+    assert len(event.sent) == 1
+    chain = event.sent[0]
+    assert hasattr(chain, "chain") and len(chain.chain) == 1
+
+
+async def test_send_local_outputs_skips_invalid_payloads():
+    event = _FakeEvent()
+    assert await send_local_outputs(None, '{"ok": true, "file_path": "/tmp/v.mp4"}') is False
+    assert await send_local_outputs(event, "not json") is False
+    assert await send_local_outputs(event, json.dumps({"ok": False})) is False
+    assert await send_local_outputs(event, json.dumps({"ok": True})) is False
+    assert event.sent == []
+
+
+async def test_generate_image_notify_and_direct_send():
+    api = _image_api()
+    api.generate = AsyncMock(return_value=_image_stub_result())
+    api.save = AsyncMock(return_value=["/tmp/mmx_image_0.png"])
+    tool = GenerateImageTool(api, cache_dir=".", operation=_noop_operation)
+    event = _FakeEvent()
+    resp = await tool._run(event=event, prompt="月光下的猫")
+    assert resp == "图片已生成并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
+    plain = [m for m in event.sent if isinstance(m, tuple) and m[0] == "plain"]
+    assert len(plain) == 1
+    assert "🎨 图片生成中（MiniMax-H3-Image）" in plain[0][1]
+    assert ("image", "/tmp/mmx_image_0.png") in event.sent
+
+
+async def test_edit_image_notify_and_direct_send():
+    api = _image_api()
+    api.generate = AsyncMock(return_value=_image_stub_result())
+    api.save = AsyncMock(return_value=["/tmp/mmx_edit_0.png"])
+    tool = _edit_image_tool(api)
+    event = _FakeEvent()
+    resp = await tool._run(
+        event=event, prompt="改成水彩", referenceImages=["https://example.com/a.jpg"]
+    )
+    assert resp == "图片已编辑并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
+    plain = [m for m in event.sent if isinstance(m, tuple) and m[0] == "plain"]
+    assert len(plain) == 1 and "🎨 图片编辑中（MiniMax-H3-Image）" in plain[0][1]
+    assert ("image", "/tmp/mmx_edit_0.png") in event.sent
+
+
+async def test_generate_video_notify_and_direct_send():
+    api = _video_api()
+    api.generate = AsyncMock(return_value={"task_id": "task_v", "status": "Processing"})
+    api.wait_for_completion = AsyncMock(
+        return_value={"status": "Success", "video_url": "https://example.com/v.mp4"}
+    )
+    api.download = AsyncMock(return_value="/tmp/mmx_video.mp4")
+    tool = GenerateVideoTool(api, data_dir=".", operation=_noop_operation)
+    event = _FakeEvent()
+    resp = await tool._run(event=event, prompt="猫弹钢琴")
+    assert resp == "视频已生成并直接发送给用户，无需在回复中描述视频内容或声称无法发送。"
+    plain = [m for m in event.sent if isinstance(m, tuple) and m[0] == "plain"]
+    assert len(plain) == 1
+    assert "🎬 视频生成中（MiniMax-H3）" in plain[0][1]
+    chains = [m for m in event.sent if hasattr(m, "chain")]
+    assert len(chains) == 1
+
+
+async def test_edit_video_notify_and_direct_send():
+    api = _video_api()
+    api.generate = AsyncMock(return_value={"task_id": "task_e", "status": "Processing"})
+    api.wait_for_completion = AsyncMock(
+        return_value={"status": "Success", "video_url": "https://example.com/v.mp4"}
+    )
+    api.download = AsyncMock(return_value="/tmp/mmx_video_edit.mp4")
+    tool = _edit_video_tool(api)
+    event = _FakeEvent()
+    resp = await tool._run(
+        event=event, prompt="改成水彩动画", referenceVideos=["https://example.com/clip.mp4"]
+    )
+    assert resp == "视频已编辑并直接发送给用户，无需在回复中描述视频内容或声称无法发送。"
+    plain = [m for m in event.sent if isinstance(m, tuple) and m[0] == "plain"]
+    assert len(plain) == 1 and "🎬 视频编辑中（MiniMax-H3）" in plain[0][1]
+    chains = [m for m in event.sent if hasattr(m, "chain")]
+    assert len(chains) == 1
+
+
+async def test_generate_video_download_failure_keeps_json_result():
+    api = _video_api()
+    api.generate = AsyncMock(return_value={"task_id": "task_v2", "status": "Processing"})
+    api.wait_for_completion = AsyncMock(
+        return_value={"status": "Success", "video_url": "https://example.com/v.mp4"}
+    )
+    api.download = AsyncMock(side_effect=RuntimeError("下载失败"))
+    tool = GenerateVideoTool(api, data_dir=".", operation=_noop_operation)
+    event = _FakeEvent()
+    resp = _payload(await tool._run(event=event, prompt="猫弹钢琴"))
+    assert resp["ok"] is True
+    assert resp["video_url"] == "https://example.com/v.mp4"
+    assert "file_path" not in resp
+    assert not [m for m in event.sent if hasattr(m, "chain")]

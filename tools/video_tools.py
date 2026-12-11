@@ -7,6 +7,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from astrbot.api import logger
 from astrbot.core.agent.tool import ToolExecResult
@@ -16,7 +17,10 @@ from ..mmx.utils import resolve_image
 from ..mmx.video_business import VideoInputError, validate_reference_media
 from .background import BackgroundMediaTool, MediaOperation
 from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
-from .result import tool_result
+from .result import notify, send_local_outputs, tool_result
+
+if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
 
 
 def _hint_json(error: str, hint: str, example: dict | None = None) -> str:
@@ -125,7 +129,9 @@ class GenerateVideoTool(BackgroundMediaTool):
             value, data_dir=self._data_dir, extra_allowed_dirs=self._extra_allowed_dirs
         )
 
-    async def _run(self, **kwargs) -> ToolExecResult:
+    async def _run(
+        self, event: "AstrMessageEvent | None" = None, **kwargs
+    ) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(
@@ -160,6 +166,10 @@ class GenerateVideoTool(BackgroundMediaTool):
                 subject_reference = [{"type": "character", "image": [image]}]
             if reference_images:
                 reference_images = [await self._resolve_image(p) for p in reference_images]
+            await notify(
+                event,
+                f"🎬 视频生成中（{selected_model}），一般需要几分钟，完成后自动发送喵～",
+            )
             result = await self._api.generate(
                 prompt=prompt,
                 model=selected_model,
@@ -203,10 +213,15 @@ class GenerateVideoTool(BackgroundMediaTool):
                 )
             )
 
-        return await wait_video_result(
+        waited = await wait_video_result(
             self._api, task_id, model=selected_model, poll_interval=poll_interval,
             timeout=self._video_timeout, cache_dir=self._cache_dir,
         )
+        if await send_local_outputs(event, waited, video=True):
+            return tool_result(
+                "视频已生成并直接发送给用户，无需在回复中描述视频内容或声称无法发送。"
+            )
+        return waited
 
 
 async def wait_video_result(
@@ -341,7 +356,9 @@ class EditVideoTool(BackgroundMediaTool):
         self._cache_dir = cache_dir or data_dir
         self._extra_allowed_dirs = extra_allowed_dirs
 
-    async def _run(self, **kwargs) -> ToolExecResult:
+    async def _run(
+        self, event: "AstrMessageEvent | None" = None, **kwargs
+    ) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(
@@ -395,6 +412,10 @@ class EditVideoTool(BackgroundMediaTool):
                     )
                     for p in reference_images
                 ]
+            await notify(
+                event,
+                f"🎬 视频编辑中（{selected_model}），一般需要几分钟，完成后自动发送喵～",
+            )
             result = await self._api.generate(
                 prompt=prompt,
                 model=selected_model,
@@ -433,7 +454,12 @@ class EditVideoTool(BackgroundMediaTool):
                     ensure_ascii=False,
                 )
             )
-        return await wait_video_result(
+        waited = await wait_video_result(
             self._api, task_id, model=selected_model, poll_interval=poll_interval,
             timeout=self._video_timeout, cache_dir=self._cache_dir,
         )
+        if await send_local_outputs(event, waited, video=True):
+            return tool_result(
+                "视频已编辑并直接发送给用户，无需在回复中描述视频内容或声称无法发送。"
+            )
+        return waited

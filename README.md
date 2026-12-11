@@ -104,7 +104,7 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 
 ## 🤖 LLM 工具
 
-插件按 AstrBot 官方推荐方式（`@dataclass` FunctionTool + `context.add_llm_tools`）注册 **9 个 LLM 工具**，LLM 可在对话中自主调用（工具调用同样受代理与凭据管理约束）：
+插件按 AstrBot 官方推荐方式（`@filter.llm_tool` 装饰器注册）提供 **9 个 LLM 工具**，在 WebUI 插件详情页「LLM 工具」栏目可见，LLM 可在对话中自主调用（工具调用同样受代理与凭据管理约束）：
 
 | 工具名 | 功能 |
 |--------|------|
@@ -131,6 +131,8 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 ```
 
 生图/改图/视频/改视频/等待下载属于**后台媒体任务**：插件通过 AstrBot 后台任务机制跟踪，会话停止信号可中断等待；插件重载/停用时所有在途任务安全取消，不会泄漏连接。
+
+**进度提示与成果直发**：生图/改图/视频/改视频四个工具在开始生成时会先发送进度提示（🎨 图片约 30 秒–2 分钟 / 🎬 视频约几分钟），完成后直接把本地图片/视频发送到聊天，并告知 LLM 无需重复描述成果或声称无法发送；本地下载失败时回退返回远程链接，由 LLM 自行处理。
 
 ---
 
@@ -232,7 +234,7 @@ python -m pytest astrbot_plugin_minimax_provider/tests -q
 python -m compileall astrbot_plugin_minimax_provider
 ```
 
-测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性等（122 项）。
+测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性、进度提示与成果直发等（133 项）。
 
 ## 📄 许可证与致谢
 

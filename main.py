@@ -20,6 +20,7 @@ from contextlib import (
 )
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -90,6 +91,9 @@ from .tools import (
     WaitVideoTaskTool,
     WebSearchTool,
 )
+
+if TYPE_CHECKING:
+    from astrbot.core.agent.tool import ToolExecResult
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）
 _REFRESH_FATAL_CODES = {
@@ -367,7 +371,20 @@ class Main(star.Star):
             WebSearchTool(self._search),
             CheckQuotaTool(self._quota, keys),
         ]
-        context.add_llm_tools(*self._tools)
+        # 装饰器注册把 handler 写入插件元数据（仪表板「LLM 工具」可见）；
+        # 这里用既有工具的精确 schema/描述/后台标记覆写运行时工具，执行体不变。
+        manager = context.get_llm_tool_manager()
+        for tool in self._tools:
+            registered = manager.get_func(tool.name)
+            if registered is None:
+                raise RuntimeError(f"LLM 工具 {tool.name} 装饰器注册缺失")
+            # 原始工具也要带上模块归属：mark_background_media 用 tool_ref(original)
+            # 与权限包装的 resource_ref 比对，缺了会匹配不上导致后台标志补不回。
+            tool.handler_module_path = tool.handler_module_path or __name__
+            registered.parameters = tool.parameters
+            registered.description = tool.description
+            registered.is_background_task = tool.is_background_task
+            registered.handler_module_path = tool.handler_module_path
         self._background_tools = {t.name: t for t in self._tools if t.is_background_task}
 
     # ------------------------------------------------------------------
@@ -403,6 +420,288 @@ class Main(star.Star):
                 isinstance(original, (GenerateVideoTool, EditVideoTool))
                 and (tool_args or {}).get("noWait") is True
             )
+
+    # ------------------------------------------------------------------
+    # LLM 工具入口（装饰器注册，仪表板「LLM 工具」可见）
+    # 描述/参数 schema/后台标记在 __init__ 中用既有工具覆写，
+    # 这里仅承担注册与转发；可选参数默认 None 并在转发前过滤。
+    # ------------------------------------------------------------------
+
+    @filter.llm_tool(name="minimax_generate_image")
+    async def minimax_generate_image(
+        self,
+        event: AstrMessageEvent,
+        prompt: str | None = None,
+        aspectRatio: str | None = None,
+        resolution: str | None = None,
+        area: str | None = None,
+        size: str | None = None,
+        n: int | None = None,
+        seed: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        promptOptimizer: bool | None = None,
+        aigcWatermark: bool | None = None,
+        responseFormat: str | None = None,
+        model: str | None = None,
+        subjectRef: str | None = None,
+        referenceImages: list[str] | None = None,
+    ) -> "ToolExecResult":
+        """Generate images from text with MiniMax (文生图). Supports H3 image models and image-01. To edit images the user provides, use minimax_edit_image instead. Generated images are downloaded to the local AstrBot temp directory; the result includes file_paths (local paths) and image_urls (remote URLs). Always send images via the local file_paths — do not pass the remote image_urls to sending tools.
+
+        Args:
+            prompt(string): Detailed image description in English or Chinese
+            aspectRatio(string): Aspect ratio, e.g. 16:9. Open H3 also accepts auto; do not combine its explicit dimensions with an aspect ratio.
+            resolution(string): 1K, 2K or 4K on Matrix or open H3. Do not combine with explicit dimensions.
+            area(string): Alias for resolution; provide only one.
+            size(string): Open H3: auto or WIDTHxHEIGHT, e.g. 2720x1536. Do not combine with width/height.
+            n(number): Image count: open H3 1-10; Matrix and image-01 1-9.
+            seed(number): Random seed for image-01 only.
+            width(number): Set both width and height. Open H3: 655360-20000000 pixels, ratio 1:3 to 3:1. Image-01: 512-2048, multiple of 8.
+            height(number): Custom height in pixels; see width for model limits.
+            promptOptimizer(bool): Default true. H3 edits require true. H3 text-to-image with false needs explicit dimensions or a non-auto aspectRatio.
+            aigcWatermark(bool): Embed a visible watermark (open-platform route).
+            responseFormat(string): Response format: url (default) or base64.
+            model(string): Explicit models use the open platform. Omit for Matrix text-to-image when available, otherwise default_image_model. H3 edits require MiniMax-H3-Image or MiniMax-H3-Image-Highspeed, explicitly or as the configured default.
+            subjectRef(string): Image-01 character reference or H3 single-image edit. Accepts an image or type=character,image=...; conflicts with referenceImages.
+            referenceImages(array[string]): H3 edit: 1-16 image references in Picture order. Omit for generation; empty is invalid. For dedicated image editing prefer minimax_edit_image.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_generate_image")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_edit_image")
+    async def minimax_edit_image(
+        self,
+        event: AstrMessageEvent,
+        prompt: str | None = None,
+        referenceImages: list[str] | None = None,
+        model: str | None = None,
+        aspectRatio: str | None = None,
+        resolution: str | None = None,
+        area: str | None = None,
+        size: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        n: int | None = None,
+        aigcWatermark: bool | None = None,
+        responseFormat: str | None = None,
+    ) -> "ToolExecResult":
+        """Edit existing images with MiniMax H3 image models (改图): restyle, modify or combine 1-16 reference images according to the prompt. Use this whenever the user provides images to edit, instead of minimax_generate_image. Requires an H3 image model (MiniMax-H3-Image or MiniMax-H3-Image-Highspeed); omit model to use the configured default. Edited images are downloaded locally; always send images via file_paths, never the remote image_urls.
+
+        Args:
+            prompt(string): Edit instruction describing the desired result, in English or Chinese
+            referenceImages(array[string]): 1-16 images to edit, in Picture order. Required.
+            model(string): H3 image model override (MiniMax-H3-Image or MiniMax-H3-Image-Highspeed); omit for the configured default.
+            aspectRatio(string): Aspect ratio, e.g. 16:9 or auto. Do not combine with explicit dimensions.
+            resolution(string): 1K, 2K or 4K. Do not combine with explicit dimensions.
+            area(string): Alias for resolution; provide only one.
+            size(string): auto or WIDTHxHEIGHT, e.g. 2720x1536. Do not combine with width/height.
+            width(number): Set both width and height: 655360-20000000 pixels, ratio 1:3 to 3:1.
+            height(number): Custom height in pixels; see width for limits.
+            n(number): Edited image count: 1-10.
+            aigcWatermark(bool): Embed a visible watermark.
+            responseFormat(string): Response format: url (default) or base64.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_edit_image")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_generate_video")
+    async def minimax_generate_video(
+        self,
+        event: AstrMessageEvent,
+        prompt: str | None = None,
+        model: str | None = None,
+        firstFrame: str | None = None,
+        lastFrame: str | None = None,
+        subjectImage: str | None = None,
+        callbackUrl: str | None = None,
+        noWait: bool | None = None,
+        pollInterval: int | None = None,
+        duration: int | None = None,
+        resolution: str | None = None,
+        ratio: str | None = None,
+        referenceImages: list[str] | None = None,
+        referenceVideos: list[str] | None = None,
+        referenceAudios: list[str] | None = None,
+    ) -> "ToolExecResult":
+        """Generate a video using MiniMax AI (文生视频/图生视频).
+        To edit or transform videos/images the user provides, use minimax_edit_video instead.
+        In chat, generation and download run in the background by default. Do not resubmit after acknowledgment.
+        Modes:
+          T2V: text prompt only
+          I2V: firstFrame image
+          SEF: firstFrame + lastFrame (start-end frame interpolation)
+          S2V: subjectImage (character consistency)
+          H3 video models: text, first/last frame, or reference media; duration, resolution and ratio.
+        Model selection follows plugin configuration unless explicitly set.
+
+        Args:
+            prompt(string): Video description (required)
+            model(string): Model override. Omit to use plugin default_video_model or the configured SEF/S2V model. H3 video models use V2; available variants depend on the open platform region.
+            firstFrame(string): First frame image (URL, plugin-data path, or AstrBot temp path).
+            lastFrame(string): Last frame image. H3 accepts a last frame alone; V1 also requires firstFrame.
+            subjectImage(string): Subject reference image for character consistency (URL, plugin-data path, or AstrBot temp path).
+            callbackUrl(string): Webhook URL for completion notification
+            noWait(bool): Return the MiniMax task_id immediately. Pass it and the returned model to minimax_video_task_wait to finish later.
+            pollInterval(number): Polling interval in seconds when waiting.
+            duration(number): H3 duration in whole seconds: 5-15 for Max/Max-Turbo, otherwise 4-15.
+            resolution(string): H3 output resolution: 480P, 768P or 2K, depending on the model and region.
+            ratio(string): H3 aspect ratio: adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16. Frames use adaptive; text and Lite/NC reference media need a concrete ratio.
+            referenceImages(array[string]): Reference images for MiniMax-H3 (URL, plugin-data path, or AstrBot temp path). Up to 9.
+            referenceVideos(array[string]): Reference videos for MiniMax-H3 (URL or mm_file:// ID). Up to 3.
+            referenceAudios(array[string]): Reference audios for MiniMax-H3 (URL or mm_file:// ID). Up to 3. Requires a reference image or video.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_generate_video")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_edit_video")
+    async def minimax_edit_video(
+        self,
+        event: AstrMessageEvent,
+        prompt: str | None = None,
+        referenceVideos: list[str] | None = None,
+        referenceImages: list[str] | None = None,
+        referenceAudios: list[str] | None = None,
+        model: str | None = None,
+        duration: int | None = None,
+        resolution: str | None = None,
+        ratio: str | None = None,
+        callbackUrl: str | None = None,
+        noWait: bool | None = None,
+        pollInterval: int | None = None,
+    ) -> "ToolExecResult":
+        """Edit or transform existing videos/images with MiniMax H3 video models (改视频): restyle, extend or re-compose reference videos and images according to the prompt. Use this whenever the user provides videos or images to edit, instead of minimax_generate_video. Requires an H3 video model (e.g. MiniMax-H3); omit model to use the configured default. In chat, generation and download run in the background by default. Do not resubmit after acknowledgment.
+
+        Args:
+            prompt(string): Edit instruction describing the desired video, in English or Chinese
+            referenceVideos(array[string]): Videos to edit (URL or mm_file:// ID). Up to 3. Provide referenceVideos or referenceImages.
+            referenceImages(array[string]): Reference images to edit/animate (URL, plugin-data path, or AstrBot temp path). Up to 9.
+            referenceAudios(array[string]): Reference audios (URL or mm_file:// ID). Up to 3. Requires a reference image or video.
+            model(string): H3 video model override; omit for the configured default_video_model.
+            duration(number): H3 duration in whole seconds: 5-15 for Max/Max-Turbo, otherwise 4-15.
+            resolution(string): H3 output resolution: 480P, 768P or 2K, depending on the model and region.
+            ratio(string): H3 aspect ratio: adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16.
+            callbackUrl(string): Webhook URL for completion notification
+            noWait(bool): Return the MiniMax task_id immediately. Pass it and the returned model to minimax_video_task_wait to finish later.
+            pollInterval(number): Polling interval in seconds when waiting.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_edit_video")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_video_task_get")
+    async def minimax_video_task_get(
+        self,
+        event: AstrMessageEvent,
+        taskId: str | None = None,
+        model: str | None = None,
+    ) -> "ToolExecResult":
+        """Query a video task. Completed H3 tasks return video_url; V1 tasks return file_id.
+
+        Args:
+            taskId(string): Video generation task ID (returned by minimax_generate_video)
+            model(string): Use the same model as generation; omit to use the configured default_video_model.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_video_task_get")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_video_task_wait")
+    async def minimax_video_task_wait(
+        self,
+        event: AstrMessageEvent,
+        taskId: str | None = None,
+        model: str | None = None,
+        pollInterval: int | None = None,
+    ) -> "ToolExecResult":
+        """Wait for an existing MiniMax video task and download the result. Never submits a new generation. Send the local file_path when available.
+
+        Args:
+            taskId(string): MiniMax task_id from minimax_generate_video, not the AstrBot background task ID.
+            model(string): Use the model returned at submission, including an empty string for V1. Omit to use default_video_model.
+            pollInterval(number): Positive polling interval in seconds. Defaults to the plugin setting.
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_video_task_wait")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_video_download")
+    async def minimax_video_download(
+        self,
+        event: AstrMessageEvent,
+        fileId: str | None = None,
+        videoUrl: str | None = None,
+        out: str | None = None,
+    ) -> "ToolExecResult":
+        """Download a completed video by file ID or V2 video URL. Returns the local file path.
+
+        Args:
+            fileId(string): File ID of the completed V1 video (from minimax_video_task_get result)
+            videoUrl(string): Direct URL of the completed H3 video (from minimax_video_task_get result)
+            out(string): Output file path under the plugin data directory (optional; saves to the AstrBot temp directory if omitted)
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_video_download")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_web_search")
+    async def minimax_web_search(
+        self,
+        event: AstrMessageEvent,
+        q: str | None = None,
+    ) -> "ToolExecResult":
+        """Search the web using MiniMax's search engine. Returns relevant results with titles, URLs, and snippets.
+
+        Args:
+            q(string): Search query string
+        """
+        tool = next(t for t in self._tools if t.name == "minimax_web_search")
+        kwargs = {
+            k: v
+            for k, v in locals().items()
+            if k not in ("self", "event", "tool") and v is not None
+        }
+        return await tool.call(None, event=event, **kwargs)
+
+    @filter.llm_tool(name="minimax_check_quota")
+    async def minimax_check_quota(
+        self,
+        event: AstrMessageEvent,
+    ) -> "ToolExecResult":
+        """Check MiniMax API quota and usage. Returns merged quota for configured keys."""
+        tool = next(t for t in self._tools if t.name == "minimax_check_quota")
+        return await tool.call(None, event=event)
 
     async def initialize(self) -> None:
         if self._closing:

@@ -5,13 +5,17 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from astrbot.api import logger
 from astrbot.core.agent.tool import ToolExecResult
 
 from ..mmx.apis.image import ImageAPI, _H3_MODELS
 from .background import BackgroundMediaTool, MediaOperation
-from .result import tool_result
+from .result import notify, send_local_outputs, tool_result
+
+if TYPE_CHECKING:
+    from astrbot.api.event import AstrMessageEvent
 from .schema import array_param, boolean_param, integer_param, object_parameters, string_param
 
 
@@ -143,7 +147,9 @@ class GenerateImageTool(BackgroundMediaTool):
         self._default_area = default_area
         self._default_aspect_ratio = default_aspect_ratio
 
-    async def _run(self, **kwargs) -> ToolExecResult:
+    async def _run(
+        self, event: "AstrMessageEvent | None" = None, **kwargs
+    ) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(
@@ -171,6 +177,11 @@ class GenerateImageTool(BackgroundMediaTool):
                     default_aspect_ratio=self._default_aspect_ratio,
                 ),
             }
+            await notify(
+                event,
+                f"🎨 图片生成中（{params.get('model') or self._api._default_model or 'auto'}），"
+                "一般需要 30 秒到 2 分钟，请稍等喵～",
+            )
             result = await self._api.generate(
                 prompt=prompt,
                 model=params.get("model"),
@@ -196,7 +207,12 @@ class GenerateImageTool(BackgroundMediaTool):
                 )
             )
 
-        return await _save_image_result(self._api, result, self._cache_dir)
+        saved_result = await _save_image_result(self._api, result, self._cache_dir)
+        if await send_local_outputs(event, saved_result):
+            return tool_result(
+                "图片已生成并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
+            )
+        return saved_result
 
 
 @dataclass
@@ -259,7 +275,9 @@ class EditImageTool(BackgroundMediaTool):
         self._default_area = default_area
         self._default_aspect_ratio = default_aspect_ratio
 
-    async def _run(self, **kwargs) -> ToolExecResult:
+    async def _run(
+        self, event: "AstrMessageEvent | None" = None, **kwargs
+    ) -> ToolExecResult:
         prompt = kwargs.get("prompt", "")
         if not prompt:
             return tool_result(
@@ -319,6 +337,10 @@ class EditImageTool(BackgroundMediaTool):
                     default_aspect_ratio=self._default_aspect_ratio,
                 ),
             }
+            await notify(
+                event,
+                f"🎨 图片编辑中（{effective_model}），一般需要 30 秒到 2 分钟，请稍等喵～",
+            )
             result = await self._api.generate(
                 prompt=prompt,
                 model=params.get("model"),
@@ -343,4 +365,9 @@ class EditImageTool(BackgroundMediaTool):
                 )
             )
 
-        return await _save_image_result(self._api, result, self._cache_dir)
+        saved_result = await _save_image_result(self._api, result, self._cache_dir)
+        if await send_local_outputs(event, saved_result):
+            return tool_result(
+                "图片已编辑并直接发送给用户，无需在回复中描述图片内容或声称无法发送。"
+            )
+        return saved_result

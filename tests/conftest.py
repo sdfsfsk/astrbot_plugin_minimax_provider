@@ -88,6 +88,20 @@ def _load_real_tool_module() -> bool:
         components = types.ModuleType("astrbot.core.message.components")
         for name in ("At", "AtAll", "BaseMessageComponent", "Image", "Json", "Plain"):
             setattr(components, name, type(name, (), {}))
+
+        class _VideoStub:
+            """离线 Video 组件桩：fromFileSystem 只做路径归一，不访问文件系统。"""
+
+            def __init__(self, file: str = "", path: str = "", **_) -> None:
+                self.file = file
+                self.path = path
+
+            @staticmethod
+            def fromFileSystem(path, **_):
+                resolved = Path(path).resolve(strict=False)
+                return _VideoStub(file=resolved.as_uri(), path=str(resolved))
+
+        components.Video = _VideoStub
         sys.modules["astrbot.core.message.components"] = components
     try:
         importlib.import_module("astrbot.core.agent.tool")
