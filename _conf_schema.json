@@ -57,6 +57,12 @@
     "hint": "开启后 LLM 工具可读取 AstrBot 临时目录中的聊天图片（用于改图、图生视频、首尾帧、主体参考）。关闭可收紧文件访问范围。",
     "default": true
   },
+  "force_minimax_search": {
+    "description": "强制使用 MiniMax 搜索",
+    "type": "bool",
+    "hint": "开启后插件启动时自动关闭 AstrBot 自带联网搜索（provider_settings.web_search），联网搜索统一走 minimax_web_search 工具；插件卸载/停用时自动恢复原开关。关闭则恢复自带搜索。修改后重载插件生效。",
+    "default": true
+  },
   "video_poll_interval": {
     "description": "视频轮询间隔（秒）",
     "type": "int",

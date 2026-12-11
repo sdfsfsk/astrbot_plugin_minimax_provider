@@ -228,6 +228,7 @@ class Main(star.Star):
         if self._image_area not in ("1K", "2K", "4K"):
             self._image_area = "2K"
         self._image_aspect_ratio = str(config.get("image_aspect_ratio", "")).strip()
+        self._force_minimax_search = bool(config.get("force_minimax_search", True))
 
         self._plugin_data_dir = star.StarTools.get_data_dir(_PLUGIN_NAME)
         # 缓存目录：生成的媒体文件只作中转，统一放 AstrBot 临时目录
@@ -741,6 +742,7 @@ class Main(star.Star):
             )
             await self._refresh_media_defaults()
             await self._sync_provider_source()
+            await self._apply_web_search_policy()
             if self._closing:
                 raise RuntimeError("插件正在停止")
             if not owns_provider_adapter_type(self):
@@ -807,6 +809,7 @@ class Main(star.Star):
             cleanup.push_async_callback(self._oauth_http.aclose)
             cleanup.push_async_callback(self._media_http.aclose)
             cleanup.push_async_callback(self._stop_integrations)
+            cleanup.push_async_callback(self._restore_web_search_policy)
             await cancel_tasks(*list(self._media_tasks))
             self._media_tasks.clear()
 
@@ -1924,6 +1927,65 @@ class Main(star.Star):
             if page > 1:
                 lines.append(f"上一页: /minimax_quota page {page - 1}")
         yield event.plain_result("\n".join(lines))
+
+    # ------------------------------------------------------------------
+    # 搜索策略：启动时禁用 AstrBot 自带搜索，强制只走 minimax_web_search
+    # ------------------------------------------------------------------
+
+    def _web_search_marker_path(self) -> Path:
+        """本插件禁用自带搜索的标记文件（仅记录由本插件造成的禁用）。"""
+        data_dir = Path(self._plugin_data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        return data_dir / "websearch_force.marker"
+
+    async def _apply_web_search_policy(self) -> None:
+        """启动时按配置接管搜索入口。
+
+        force_minimax_search 开启（默认）时关闭 AstrBot 自带联网搜索
+        （provider_settings.web_search），使 minimax_web_search 成为唯一
+        搜索通道；原值为开启时写标记文件，供终止/关闭开关时恢复。
+        """
+        if not self._force_minimax_search:
+            await self._restore_web_search_policy()
+            return
+        try:
+            conf = self.context.get_config()
+            prov_settings = conf.get("provider_settings", {})
+            if not isinstance(prov_settings, dict):
+                logger.warning("[minimax] provider_settings 结构异常，跳过搜索策略")
+                return
+            if prov_settings.get("web_search", False):
+                marker = self._web_search_marker_path()
+                temp_marker = marker.with_suffix(".tmp")
+                temp_marker.write_text("restore=true\n", encoding="utf-8")
+                temp_marker.replace(marker)
+                prov_settings["web_search"] = False
+                conf.save_config()
+                logger.info(
+                    "[minimax] 已禁用 AstrBot 自带联网搜索，强制使用 minimax_web_search"
+                )
+            else:
+                logger.info(
+                    "[minimax] AstrBot 自带联网搜索本已关闭，搜索统一走 minimax_web_search"
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[minimax] 应用搜索策略失败: {type(exc).__name__}")
+
+    async def _restore_web_search_policy(self) -> None:
+        """终止/关闭开关时恢复自带搜索（仅当禁用确由本插件造成）。"""
+        marker = self._web_search_marker_path()
+        if not marker.exists():
+            return
+        try:
+            conf = self.context.get_config()
+            prov_settings = conf.get("provider_settings", {})
+            if isinstance(prov_settings, dict):
+                prov_settings["web_search"] = True
+                conf.save_config()
+            marker.unlink(missing_ok=True)
+            logger.info("[minimax] 已恢复 AstrBot 自带联网搜索开关")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[minimax] 恢复搜索策略失败: {type(exc).__name__}")
 
     # ------------------------------------------------------------------
     # 全员媒体指令（LLM 工具的薄包装：解析参数 → 复用工具 → 回执兜底）

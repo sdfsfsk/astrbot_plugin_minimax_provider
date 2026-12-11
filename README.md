@@ -16,7 +16,7 @@
 | 💬 对话供应商 | 注册 `minimax_account` 供应商类型（Anthropic Messages 兼容通道），登录后自动写入「模型供应商」页，聊天模型目录实时取自官方接口 |
 | 🎨 生图 / 改图 | H3 Image 系列（文生图 / 参考图编辑 / 主体参考 / 多参考图）与 image-01 系列，LLM 工具调用，自动保存并发送到聊天 |
 | 🎬 视频 / 改视频 | H3 系列（文生视频 / 首帧 / 首尾帧 / 参考媒体编辑）、Hailuo 系列、S2V-01 主体参考；LLM 工具调用，后台轮询，完成后自动下载发送 |
-| 🔍 联网搜索 | MiniMax Coding Plan 搜索接口，LLM 工具入口，模型在对话中自主调用 |
+| 🔍 联网搜索 | MiniMax Coding Plan 搜索接口，LLM 工具入口，模型在对话中自主调用；默认启动时禁用 AstrBot 自带搜索，强制只走 MiniMax（`force_minimax_search` 可关，卸载自动恢复） |
 | 💰 额度查询 | 账号积分池 / 订阅套餐余量 / 开放平台 Key 余额，多 Key 池按剩余额度自动轮换 |
 | 📅 签到积分 | 手动签到 + 可选每日自动签到（按天幂等，不会重复叠加） |
 | 🧠 推理档位 | `default / low / medium / high / xhigh / max` 六档思考深度，指令实时切换 |
@@ -162,6 +162,8 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 
 **进度提示与成果直发**：生图/改图/视频/改视频四个工具在开始生成时会先发送进度提示（🎨 图片约 30 秒–2 分钟 / 🎬 视频约几分钟），完成后直接把本地图片/视频发送到聊天，并告知 LLM 无需重复描述成果或声称无法发送；本地下载失败时回退返回远程链接，由 LLM 自行处理。
 
+**搜索入口强制接管**：`force_minimax_search` 默认开启——插件启动时自动关闭 AstrBot 自带联网搜索（`provider_settings.web_search`），`minimax_web_search` 成为唯一搜索工具；若自带搜索原本开启，插件会写标记文件记录，卸载/停用或关闭该开关时自动恢复原值，不会永久改动用户设置。
+
 ---
 
 ## ⚙️ 配置项
@@ -187,6 +189,7 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 | `video_subject_model` | string | 空 | 主体参考默认模型；留空 S2V-01 |
 | `image_area` | string | `2K` | LLM 生图/改图工具未指定尺寸时的默认面积档位（`1K/2K/4K`，仅 H3） |
 | `image_aspect_ratio` | string | 空 | LLM 生图/改图工具未指定比例时的默认宽高比；留空由模型决定 |
+| `force_minimax_search` | bool | `true` | 启动时关闭 AstrBot 自带联网搜索（`provider_settings.web_search`），强制只走 `minimax_web_search`；插件卸载/停用或关闭开关时自动恢复原值 |
 
 ---
 
@@ -262,7 +265,7 @@ python -m pytest astrbot_plugin_minimax_provider/tests -q
 python -m compileall astrbot_plugin_minimax_provider
 ```
 
-测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性、进度提示与成果直发、全员媒体指令参数解析/媒体提取/编排决策等（165 项）。
+测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性、进度提示与成果直发、全员媒体指令参数解析/媒体提取/编排决策、搜索策略禁用与恢复等（174 项）。
 
 ## 📄 许可证与致谢
 
