@@ -1,6 +1,6 @@
 # astrbot_plugin_minimax_provider
 
-**MiniMax 统一账号接入插件** —— 用一个 MiniMax 账号登录态，驱动 AstrBot 的对话、生图/改图、视频/改视频、联网搜索、额度查询与签到积分。生图、改图、视频、改视频、联网搜索、额度查询**全部以 LLM 工具提供**，群友直接对话即可触发，无需记忆指令。
+**MiniMax 统一账号接入插件** —— 用一个 MiniMax 账号登录态，驱动 AstrBot 的对话、生图/改图、视频/改视频、联网搜索、额度查询与签到积分。生图、改图、视频、改视频、联网搜索、额度查询**全部以 LLM 工具提供**，群友直接对话即可触发，无需记忆指令；另提供**全员可用的四条媒体指令**（生图/改图/视频/改视频），不经过 LLM 也能直接出片。插件图标使用 MiniMax 官方品牌资产（见文末致谢）。
 
 适配 **AstrBot ≥ 4.30.0**。模型目录**在线自动发现**，官方上新模型无需升级插件即可使用；全部网络请求**可选走代理**；凭据**加密落盘**。
 
@@ -82,7 +82,7 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 
 ## ⌨️ 指令表
 
-以下指令均为**管理员专用**，只负责账号与设置管理；生图、改图、视频、改视频、联网搜索由 **LLM 工具**承担（见下节），全员直接对话即可触发。指令前缀跟随 AstrBot 配置（默认 `/`）。
+账号与设置管理指令为**管理员专用**；生图、改图、视频、改视频另有**全员可用**的媒体指令（见下表后小节），也可直接对话交给 **LLM 工具**（见下节）；联网搜索仅由 LLM 工具承担。指令前缀跟随 AstrBot 配置（默认 `/`）。
 
 | 指令 | 权限 | 说明 |
 |------|------|------|
@@ -99,6 +99,34 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 **媒体输入支持**：LLM 工具的图片参数接受聊天图片 URL、插件数据目录与（可选，`allow_astrbot_temp_dir`）AstrBot 临时目录中的本地文件；视频/音频参考接受 URL 或 `mm_file://` 文件 ID。
 
 **视频模型自动选择**：首帧+尾帧 → `video_sef_model`（留空跟随视频目录最新 H3）；主体参考 → `video_subject_model`（留空 S2V-01）；其他 → `video_model`（默认 auto 在线最新）。
+
+### 🎨 全员媒体指令
+
+四条媒体指令**全员可用**（无需管理员），是 LLM 工具的薄包装：模型默认值、进度提示与成果直发与工具完全一致；视频类默认转入后台生成，完成后自动把成品发到本会话。
+
+| 指令 | 说明 |
+|------|------|
+| `/minimax_image <描述>` | 生图；附带/引用图片或正文给图片 URL 时**自动转改图** |
+| `/minimax_edit_image <修改要求>` | 改图（H3 图片模型）；参考图来自附带/引用图片、正文 URL 或 `--ref` |
+| `/minimax_video <描述>` | 视频生成；附 1–2 张图自动作首/尾帧，默认后台生成 |
+| `/minimax_edit_video <修改要求>` | 改视频（H3 视频模型）；参考媒体给视频 URL / `--reference-video` 或附带图片 |
+
+常用参数（`--flag 值` 或 `--flag=值`，带空格的值用双引号）：
+
+- 通用：`--model 模型ID`（缺省走配置/auto 在线最新）
+- 图片：`--area 1K|2K|4K`、`--ratio 16:9`、`--size 宽x高`、`--n 数量`、`--seed 整数`、`--ref 图URL,...`（可重复）、`--subject-ref 主体图`、`--watermark` / `--no-watermark`、`--no-optimize`
+- 视频：`--first-frame 图`、`--last-frame 图`、`--subject-image 图`、`--duration 秒`、`--resolution 480P|768P|2K`、`--ratio 16:9`、`--reference-video 视频URL,...`、`--reference-audio 音频URL,...`、`--no-wait`（只返回任务 ID 不等成品）
+
+示例：
+
+```
+/minimax_image 一只在樱花树下打盹的猫 --ratio 16:9 --area 2K
+/minimax_edit_image 改成水彩风格 --ref https://example.com/a.png
+/minimax_video 让这张图动起来 --duration 6 --resolution 768P   ← 附带图片自动作首帧
+/minimax_edit_video 改成吉卜力画风 --reference-video https://example.com/v.mp4
+```
+
+> 聊天中的本地视频无法被上游拉取，改视频请给 http(s) 视频链接或 `mm_file://` 文件 ID；附带/引用的**图片**可直接使用。参数错误会回复中文提示与用法。
 
 ---
 
@@ -234,7 +262,7 @@ python -m pytest astrbot_plugin_minimax_provider/tests -q
 python -m compileall astrbot_plugin_minimax_provider
 ```
 
-测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性、进度提示与成果直发等（133 项）。
+测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性、进度提示与成果直发、全员媒体指令参数解析/媒体提取/编排决策等（165 项）。
 
 ## 📄 许可证与致谢
 
@@ -242,5 +270,6 @@ python -m compileall astrbot_plugin_minimax_provider
 - 协议层改编自 [piexian/astrbot_plugin_mmx_cli_tool](https://github.com/piexian/astrbot_plugin_mmx_cli_tool)，感谢原作者。
 - 交互/生命周期模式参考 [astrbot_plugin_codex_provider](https://github.com/sdfsfsk/astrbot_plugin_codex_provider)。
 - 模型与接口文档：[MiniMax 开放平台](https://platform.minimax.cn/docs/guides/models-intro)。
+- 插件图标 `logo.png`：取自 [MiniMax 官方品牌资产](https://www.minimax.io/brand-vi)（竖版品牌色透明底，等比缩放至 256×256，符合 AstrBot 插件 Logo 1:1 规范）；MiniMax 名称与标识商标归 MiniMax 所有，仅作来源标识，未做变形或再设计。
 
 > 免责声明：本插件为社区作品，与 MiniMax 官方无隶属关系。请遵守 MiniMax 服务条款与当地法律法规，生成内容的合规性由使用者负责。

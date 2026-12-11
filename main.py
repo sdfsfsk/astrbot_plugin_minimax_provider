@@ -3,6 +3,7 @@
 
 OAuth 设备码登录 MiniMax 账号，注册 minimax_account 对话供应商；
 生图/改图/视频/改视频/联网搜索/额度查询全部注册为 LLM 工具，由模型在对话中自主调用；
+另提供全员可用的生图/改图/视频/改视频指令（LLM 工具的薄包装，附图自动识别）；
 管理指令仅保留登录/登出/签到/额度/推理档位/模型目录与切换。
 模型不硬编码：聊天目录实时读取官方公开接口，图片/视频目录实时读取官方文档页，
 失败时按 official→stale→builtin 三级回退。所有网络出口支持可选代理。
@@ -28,6 +29,7 @@ from astrbot.api import FunctionTool, logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.util import SessionController, session_waiter
 from astrbot.core.config.astrbot_config import AstrBotConfig
+from astrbot.core.message import components as Comp
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.resource_settings import tool_ref
 
@@ -90,6 +92,19 @@ from .tools import (
     QueryVideoTaskTool,
     WaitVideoTaskTool,
     WebSearchTool,
+)
+from .tools.command_args import (
+    IMAGE_FLAG_MAP,
+    VIDEO_FLAG_MAP,
+    CommandArgsError,
+    collect_media_refs,
+    event_components,
+    parse_media_args,
+    payload_reply_lines,
+    plan_media_command,
+    resolve_message_media,
+    strip_media_urls,
+    tool_payload,
 )
 
 if TYPE_CHECKING:
@@ -1909,3 +1924,164 @@ class Main(star.Star):
             if page > 1:
                 lines.append(f"上一页: /minimax_quota page {page - 1}")
         yield event.plain_result("\n".join(lines))
+
+    # ------------------------------------------------------------------
+    # 全员媒体指令（LLM 工具的薄包装：解析参数 → 复用工具 → 回执兜底）
+    # 进度提示与成果直发由工具本身承担；视频类默认后台执行避免阻塞会话。
+    # ------------------------------------------------------------------
+
+    async def _media_command(
+        self,
+        event: AstrMessageEvent,
+        raw: str,
+        *,
+        mode: str,
+        background: bool = False,
+        usage: str,
+    ) -> AsyncIterator:
+        """四条媒体指令共用流程：解析 → 附图提取 → 编排 → 执行工具。"""
+        flag_map = IMAGE_FLAG_MAP if mode in ("image", "edit_image") else VIDEO_FLAG_MAP
+        try:
+            prompt, kwargs = parse_media_args(raw, flag_map)
+        except CommandArgsError as exc:
+            yield event.plain_result(f"❌ {exc}\n用法: {usage}")
+            return
+        prompt, urls = strip_media_urls(prompt)
+        if not prompt:
+            yield event.plain_result(f"用法: {usage}")
+            return
+        components = event_components(event)
+        try:
+            chat_images = await resolve_message_media(
+                collect_media_refs(components, images=True, videos=False),
+                data_dir=str(self._plugin_data_dir),
+                extra_allowed_dirs=self._extra_dirs,
+                allow_trusted_local_path=True,
+            )
+        except CommandArgsError as exc:
+            yield event.plain_result(f"❌ {exc}")
+            return
+        chat_videos = collect_media_refs(components, images=False, videos=True)
+        try:
+            tool_name, final_kwargs = plan_media_command(
+                mode, prompt, kwargs, urls, chat_images, chat_videos
+            )
+        except CommandArgsError as exc:
+            yield event.plain_result(f"❌ {exc}\n用法: {usage}")
+            return
+        tool = next(t for t in self._tools if t.name == tool_name)
+        if background and not final_kwargs.get("noWait"):
+            task = asyncio.create_task(
+                self._run_media_command_tool(event, tool, final_kwargs)
+            )
+            self._media_tasks.add(task)
+            task.add_done_callback(self._media_tasks.discard)
+            yield event.plain_result(
+                "🎬 已转入后台生成，进度与成品会自动发到本会话，无需重复提交喵～"
+            )
+            return
+        try:
+            raw_result = await tool.call(None, event=event, **final_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[minimax] 媒体指令执行失败: {exc}")
+            yield event.plain_result(f"❌ 执行失败: {exc}")
+            return
+        async for result in self._media_command_reply(event, raw_result):
+            yield result
+
+    async def _run_media_command_tool(
+        self, event: AstrMessageEvent, tool, kwargs: dict
+    ) -> None:
+        """后台执行媒体指令：成品由工具直发，失败/未直发时补发回执。"""
+        try:
+            raw_result = await tool.call(None, event=event, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"[minimax] 后台媒体指令失败: {exc}")
+            await self._safe_send(event, f"❌ 后台生成失败: {exc}")
+            return
+        payload = tool_payload(raw_result)
+        if payload is None:
+            return  # 直发哨兵：成品已发送
+        lines = payload_reply_lines(payload)
+        if payload.get("ok") and payload.get("file_path"):
+            # 本地视频直发失败时的兜底：再尝试一次发送文件
+            try:
+                await event.send(
+                    MessageChain(
+                        chain=[Comp.File(name=Path(payload["file_path"]).name,
+                                         file=payload["file_path"])]
+                    )
+                )
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        await self._safe_send(event, "\n".join(lines))
+
+    async def _safe_send(self, event: AstrMessageEvent, text: str) -> None:
+        try:
+            await event.send(event.plain_result(text))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[minimax] 指令回执发送失败: {exc}")
+
+    async def _media_command_reply(
+        self, event: AstrMessageEvent, raw_result: str
+    ) -> AsyncIterator:
+        """工具结果 → 指令回执：哨兵不再回复；JSON 给兜底信息或图片。"""
+        payload = tool_payload(raw_result)
+        if payload is None:
+            return  # 成果已直发
+        if payload.get("ok"):
+            paths = payload.get("file_paths") or []
+            if paths:
+                for path in paths:
+                    yield event.image_result(str(path))
+                return
+            urls = payload.get("image_urls") or []
+            if urls:
+                yield event.image_result(str(urls[0]))
+                return
+        lines = payload_reply_lines(payload)
+        if lines:
+            yield event.plain_result("\n".join(lines))
+
+    @filter.command("minimax_image")
+    async def minimax_image_command(self, event: AstrMessageEvent, *, prompt: str = ""):
+        """全员生图指令：/minimax_image <描述> [--model X --area 2K --ratio 16:9 --n 2 ...]；附带/引用图片或给出图片 URL 自动转改图。"""
+        raw = _command_tail(event, prompt)
+        async for result in self._media_command(
+            event, raw, mode="image",
+            usage="/minimax_image <画面描述> [--model 模型] [--area 1K|2K|4K] [--ratio 16:9] [--n 数量] [--ref 图片URL,...]；带图即改图",
+        ):
+            yield result
+
+    @filter.command("minimax_edit_image")
+    async def minimax_edit_image_command(self, event: AstrMessageEvent, *, prompt: str = ""):
+        """全员改图指令：/minimax_edit_image <修改要求>，参考图来自附带/引用图片、正文 URL 或 --ref（需 H3 图片模型）。"""
+        raw = _command_tail(event, prompt)
+        async for result in self._media_command(
+            event, raw, mode="edit_image",
+            usage="/minimax_edit_image <修改要求> [--ref 图片URL,...] [--model H3图片模型]；参考图可附带/引用图片或直接给 URL",
+        ):
+            yield result
+
+    @filter.command("minimax_video")
+    async def minimax_video_command(self, event: AstrMessageEvent, *, prompt: str = ""):
+        """全员视频生成指令：/minimax_video <描述> [--first-frame URL --duration 6 --resolution 768P ...]；默认后台生成，附图自动作首帧。"""
+        raw = _command_tail(event, prompt)
+        async for result in self._media_command(
+            event, raw, mode="video", background=True,
+            usage="/minimax_video <视频描述> [--model 模型] [--first-frame 图片] [--last-frame 图片] [--duration 秒] [--resolution 480P|768P|2K] [--ratio 16:9] [--no-wait]；附 1-2 张图自动作首/尾帧",
+        ):
+            yield result
+
+    @filter.command("minimax_edit_video")
+    async def minimax_edit_video_command(self, event: AstrMessageEvent, *, prompt: str = ""):
+        """全员改视频指令：/minimax_edit_video <修改要求> --reference-video URL（或附带/引用图片、视频链接；需 H3 视频模型）。"""
+        raw = _command_tail(event, prompt)
+        async for result in self._media_command(
+            event, raw, mode="edit_video", background=True,
+            usage="/minimax_edit_video <修改要求> [--reference-video 视频URL,...] [--ref 图片URL,...] [--model H3视频模型] [--duration 秒]；参考媒体可给 URL 或附带图片",
+        ):
+            yield result

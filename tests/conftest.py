@@ -86,22 +86,43 @@ def _load_real_tool_module() -> bool:
         sys.modules["astrbot"].core = core
     if "astrbot.core.message.components" not in sys.modules:
         components = types.ModuleType("astrbot.core.message.components")
-        for name in ("At", "AtAll", "BaseMessageComponent", "Image", "Json", "Plain"):
+        for name in ("At", "AtAll", "BaseMessageComponent", "Json", "Plain"):
             setattr(components, name, type(name, (), {}))
 
-        class _VideoStub:
-            """离线 Video 组件桩：fromFileSystem 只做路径归一，不访问文件系统。"""
+        class _MediaStub:
+            """离线 Image 组件桩：仅携带 url/file/path 字段，不访问网络。"""
 
-            def __init__(self, file: str = "", path: str = "", **_) -> None:
+            def __init__(self, url: str = "", file: str = "", path: str = "", **_) -> None:
+                self.url = url
                 self.file = file
                 self.path = path
+
+        class _VideoStub(_MediaStub):
+            """离线 Video 组件桩：fromFileSystem 只做路径归一，不访问文件系统。"""
 
             @staticmethod
             def fromFileSystem(path, **_):
                 resolved = Path(path).resolve(strict=False)
                 return _VideoStub(file=resolved.as_uri(), path=str(resolved))
 
+        class _ReplyStub:
+            """离线 Reply 组件桩：chain 携带被引用消息的组件列表。"""
+
+            def __init__(self, chain: list | None = None, **_) -> None:
+                self.chain = chain or []
+
+        class _FileStub:
+            """离线 File 组件桩：与真实 File(name, file, url) 构造签名对齐。"""
+
+            def __init__(self, name: str = "", file: str = "", url: str = "", **_) -> None:
+                self.name = name
+                self.file_ = file
+                self.url = url
+
+        components.Image = _MediaStub
         components.Video = _VideoStub
+        components.Reply = _ReplyStub
+        components.File = _FileStub
         sys.modules["astrbot.core.message.components"] = components
     try:
         importlib.import_module("astrbot.core.agent.tool")
