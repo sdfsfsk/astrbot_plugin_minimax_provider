@@ -54,7 +54,7 @@
   "allow_astrbot_temp_dir": {
     "description": "允许读取 AstrBot 临时目录",
     "type": "bool",
-    "hint": "开启后 LLM 工具与直接指令可读取 AstrBot 临时目录中的聊天图片（用于图生图、首尾帧、主体参考）。关闭可收紧文件访问范围。",
+    "hint": "开启后 LLM 工具可读取 AstrBot 临时目录中的聊天图片（用于改图、图生视频、首尾帧、主体参考）。关闭可收紧文件访问范围。",
     "default": true
   },
   "video_poll_interval": {
@@ -90,13 +90,13 @@
   "video_subject_model": {
     "description": "主体参考视频默认模型",
     "type": "string",
-    "hint": "提供 --subject-image 主体参考图时使用的模型。留空使用 S2V-01（当前官方主体参考模型）。",
+    "hint": "LLM 视频工具提供 subjectImage 主体参考图时使用的模型。留空使用 S2V-01（当前官方主体参考模型）。",
     "default": ""
   },
   "image_area": {
     "description": "图片默认面积档位",
     "type": "string",
-    "hint": "直接指令生图未指定 --area/--resolution/--width 时使用的默认档位（H3 图片模型）。LLM 工具可自行指定。",
+    "hint": "LLM 生图/改图工具未指定 area/resolution/宽高时使用的默认档位（仅 H3 图片模型生效）。工具显式指定时优先。",
     "options": ["1K", "2K", "4K"],
     "labels": ["1K（省额度）", "2K（默认）", "4K（高清）"],
     "default": "2K"
@@ -104,7 +104,7 @@
   "image_aspect_ratio": {
     "description": "图片默认宽高比",
     "type": "string",
-    "hint": "留空由模型自动决定。可填 16:9、9:16、1:1、4:3、3:4、3:2、2:3、21:9 等。直接指令未指定 --aspect-ratio 时使用。",
+    "hint": "留空由模型自动决定。可填 16:9、9:16、1:1、4:3、3:4、3:2、2:3、21:9 等。LLM 生图/改图工具未指定 aspectRatio 时使用。",
     "default": ""
   }
 }

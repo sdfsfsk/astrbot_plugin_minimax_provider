@@ -1,8 +1,9 @@
 # Adapted from piexian/astrbot_plugin_mmx_cli_tool (AGPL-3.0).
 """MiniMax 统一账号接入 — AstrBot 插件入口。
 
-OAuth 设备码登录 MiniMax 账号，注册 minimax_account 对话供应商，
-提供生图/视频生成、联网搜索、额度查询、签到积分、推理档位与在线模型发现。
+OAuth 设备码登录 MiniMax 账号，注册 minimax_account 对话供应商；
+生图/改图/视频/改视频/联网搜索/额度查询全部注册为 LLM 工具，由模型在对话中自主调用；
+管理指令仅保留登录/登出/签到/额度/推理档位/模型目录与切换。
 模型不硬编码：聊天目录实时读取官方公开接口，图片/视频目录实时读取官方文档页，
 失败时按 official→stale→builtin 三级回退。所有网络出口支持可选代理。
 """
@@ -10,13 +11,10 @@ OAuth 设备码登录 MiniMax 账号，注册 minimax_account 对话供应商，
 from __future__ import annotations
 
 import asyncio
-import html
-import re
 import time as _time
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import (
     AsyncExitStack,
-    aclosing,
     asynccontextmanager,
     contextmanager,
 )
@@ -29,11 +27,8 @@ from astrbot.api import FunctionTool, logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.util import SessionController, session_waiter
 from astrbot.core.config.astrbot_config import AstrBotConfig
-from astrbot.core.message import components as Comp
-from astrbot.core.message.components import Video
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.resource_settings import tool_ref
-from astrbot.core.utils.active_event_registry import active_event_registry
 
 from .media_models import (
     FALLBACK_IMAGE_MODELS,
@@ -46,17 +41,10 @@ from .media_models import (
 )
 from .mmx import MiniMaxClient
 from .mmx.account import MiniMaxCodeAccount
-from .mmx.apis.image import ImageAPI, _H3_MODELS
+from .mmx.apis.image import ImageAPI
 from .mmx.apis.quota import QuotaAPI
 from .mmx.apis.search import SearchAPI
 from .mmx.apis.video import VideoAPI
-from .mmx.direct_command_args import (
-    DirectCommandError,
-    ImageCommandArgs,
-    VideoCommandArgs,
-    parse_image_command,
-    parse_video_command,
-)
 from .mmx.endpoints import REGIONS
 from .mmx.errors import ErrorCategory, MiniMaxError, friendly_message
 from .mmx.keypool import KeyPool, unique_keys
@@ -90,18 +78,18 @@ from .mmx.quota_usage import (
     normalize_quota_models,
     quota_window_label,
 )
-from .mmx.utils import get_shared_temp_dir, resolve_image
-from .mmx.vision_input import extract_image_inputs
+from .mmx.utils import get_shared_temp_dir
 from .tools import (
     CheckQuotaTool,
     DownloadVideoTool,
+    EditImageTool,
+    EditVideoTool,
     GenerateImageTool,
     GenerateVideoTool,
     QueryVideoTaskTool,
     WaitVideoTaskTool,
     WebSearchTool,
 )
-from .tools.video_tools import wait_and_download_video
 
 #: 刷新令牌被服务端明确拒绝的错误码（仅这些才清除本地登录态）
 _REFRESH_FATAL_CODES = {
@@ -121,16 +109,6 @@ EFFORT_LEVELS = ("default", "low", "medium", "high", "xhigh", "max")
 _SUBJECT_FALLBACK_MODEL = "S2V-01"
 
 _PLUGIN_NAME = "astrbot_plugin_minimax_provider"
-
-
-def _clean_display_text(value: object, *, limit: int | None = None) -> str:
-    text = str(value or "")
-    text = re.sub(r"<[^>]+>", "", text)
-    text = html.unescape(text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if limit is not None and len(text) > limit:
-        return text[:limit].rstrip()
-    return text
 
 
 def _format_quota_window(label: str, window: dict, *, is_video: bool = False) -> str:
@@ -203,7 +181,7 @@ def _media_catalog_lines(catalog: dict, *, kind_label: str) -> list[str]:
 
 
 class Main(star.Star):
-    """MiniMax 统一账号插件：OAuth 登录、对话供应商、生图/视频、搜索、额度签到。"""
+    """MiniMax 统一账号插件：OAuth 登录、对话供应商、LLM 媒体/搜索工具、额度签到。"""
 
     def __init__(self, context: star.Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -340,7 +318,7 @@ class Main(star.Star):
         self._closing = False
         self._terminate_task: asyncio.Task | None = None
 
-        # ---- LLM 工具 ----
+        # ---- LLM 工具（生图/改图/视频/改视频/搜索/额度全部交给 LLM 调用） ----
         _data_dir = str(self._plugin_data_dir)
         _cache_dir = str(self._cache_dir)
         media_operation = self._media_operation
@@ -349,8 +327,26 @@ class Main(star.Star):
                 self._image,
                 cache_dir=_cache_dir,
                 operation=media_operation,
+                default_area=self._image_area,
+                default_aspect_ratio=self._image_aspect_ratio,
+            ),
+            EditImageTool(
+                self._image,
+                cache_dir=_cache_dir,
+                operation=media_operation,
+                default_area=self._image_area,
+                default_aspect_ratio=self._image_aspect_ratio,
             ),
             GenerateVideoTool(
+                self._video,
+                self._video_poll_interval,
+                self._video_timeout,
+                data_dir=_data_dir,
+                cache_dir=_cache_dir,
+                extra_allowed_dirs=self._extra_dirs,
+                operation=media_operation,
+            ),
+            EditVideoTool(
                 self._video,
                 self._video_poll_interval,
                 self._video_timeout,
@@ -404,7 +400,7 @@ class Main(star.Star):
         if ref.source == "plugin" and ref.name == tool.name and ref == tool_ref(original):
             # 同一事件按序复用权限包装，每次都按本次参数设置模式。
             tool.is_background_task = not (
-                isinstance(original, GenerateVideoTool)
+                isinstance(original, (GenerateVideoTool, EditVideoTool))
                 and (tool_args or {}).get("noWait") is True
             )
 
@@ -1497,432 +1493,8 @@ class Main(star.Star):
         yield event.plain_result("\n".join(lines))
 
     # ------------------------------------------------------------------
-    # 媒体指令辅助
+    # 额度指令
     # ------------------------------------------------------------------
-
-    def _start_media_command(
-        self,
-        event: AstrMessageEvent,
-        results: AsyncGenerator[MessageChain, None],
-    ) -> bool:
-        """登记直接指令的后台任务，向发起会话回送结果。"""
-        stop = active_event_registry.get_background_stop_signal(event)
-        if stop.is_set():
-            return False
-        umo = event.unified_msg_origin
-
-        async def deliver() -> None:
-            try:
-                with self._media_operation():
-                    if stop.is_set():
-                        return
-                    async with aclosing(results):
-                        message = await anext(results)
-                    if self._closing:
-                        return
-                    if not stop.is_set():
-                        await self._send_media_result(event, umo, message)
-            except Exception:
-                logger.exception("[minimax] 无法向 %s 回送媒体指令结果", umo)
-
-        with self._media_operation():
-            task = asyncio.create_task(deliver())
-            active_event_registry.register_background_task(event, task)
-        return True
-
-    async def _send_media_result(
-        self, event: AstrMessageEvent, umo: str, message: MessageChain
-    ) -> None:
-        if event.platform_meta.support_proactive_message:
-            try:
-                if await self.context.send_message(umo, message):
-                    return
-            except NotImplementedError:
-                pass
-        await event.send(message)
-
-    # ------------------------------------------------------------------
-    # 生图指令
-    # ------------------------------------------------------------------
-
-    @filter.command("minimax_image")
-    async def minimax_image(self, event: AstrMessageEvent, *, prompt: str = ""):
-        """生成图片。用法: /minimax_image <描述> [--model ID] [--area 2K] [--aspect-ratio 16:9]"""
-        raw_args = _command_tail(event, prompt)
-        try:
-            args = parse_image_command(raw_args)
-        except DirectCommandError as e:
-            yield event.plain_result(str(e))
-            return
-        try:
-            # 模型选择：显式 --model 优先，否则用配置（auto 实时解析官方最新）
-            model_setting = (args.model or "").strip()
-            if not model_setting or model_setting.lower() == "auto":
-                model_setting = self._image_model_setting
-            model = await resolve_image_model(model_setting, self._proxy or None)
-
-            subject_ref_value = args.subject_ref
-            if subject_ref_value == "":
-                subject_refs, _ = await extract_image_inputs(
-                    event.get_messages(),
-                    image_type=Comp.Image,
-                    reply_type=Comp.Reply,
-                    event=event,
-                    limit=1,
-                )
-                subject_ref_value = subject_refs[0] if subject_refs else None
-                if not subject_ref_value:
-                    yield event.plain_result(
-                        "请为 --subject-ref 提供图片 URL 或插件数据目录内路径，或附带/引用一张图片后重试。"
-                    )
-                    return
-            # area/resolution/宽高都未指定时，H3 模型用配置的默认面积档位
-            # （image-01 系列不接受 resolution，保持 None 交由服务端默认）
-            area = args.area
-            if (
-                area is None
-                and args.resolution is None
-                and args.width is None
-                and model in _H3_MODELS
-            ):
-                area = self._image_area
-            aspect_ratio = args.aspect_ratio or self._image_aspect_ratio or None
-            result = await self._image.generate(
-                prompt=args.prompt,
-                model=model,
-                n=args.n,
-                aspect_ratio=aspect_ratio,
-                resolution=args.resolution,
-                width=args.width,
-                height=args.height,
-                response_format=args.response_format,
-                prompt_optimizer=args.prompt_optimizer,
-                aigc_watermark=args.aigc_watermark,
-                size=args.size,
-                area=area,
-                subject_ref=subject_ref_value,
-                reference_images=args.reference_images,
-                seed=args.seed,
-            )
-        except MiniMaxError as e:
-            yield event.plain_result(friendly_message(e))
-            return
-        except Exception as e:
-            logger.error(f"[minimax] 生图失败: {e}")
-            yield event.plain_result(f"图片生成失败: {e}")
-            return
-
-        failed_items = (result.get("meta") or {}).get("failed_items") or []
-        if failed_items:
-            logger.warning(f"[minimax] 生图部分失败: {failed_items}")
-        data = result.get("data", {})
-        urls = data.get("image_urls", [])
-        base64_images = data.get("image_base64", [])
-        if not urls and not base64_images:
-            yield event.plain_result("图片生成失败：未返回链接。")
-            return
-
-        saved = []
-        try:
-            saved = await self._image.save(result, out_dir=str(self._cache_dir))
-        except Exception as e:
-            logger.warning(f"[minimax] 图片下载失败，将尝试直接发送远程图片: {e}")
-
-        if saved:
-            yield event.image_result(saved[0])
-            return
-        if urls:
-            yield event.image_result(urls[0])
-
-    # ------------------------------------------------------------------
-    # 视频指令
-    # ------------------------------------------------------------------
-
-    @filter.command("minimax_video")
-    async def minimax_video(self, event: AstrMessageEvent, *, prompt: str = ""):
-        """生成视频。用法: /minimax_video <描述> [--first-frame 图] [--last-frame 图] [--no-wait]"""
-        raw_args = _command_tail(event, prompt)
-        try:
-            args = parse_video_command(raw_args)
-        except DirectCommandError as e:
-            yield event.plain_result(str(e))
-            return
-        try:
-            first_frame_ref = args.first_frame
-            last_frame_ref = args.last_frame
-            subject_image_ref = args.subject_image
-            first_frame_trusted = False
-            last_frame_trusted = False
-            subject_image_trusted = False
-            frame_flags_present = (
-                args.first_frame is not None or args.last_frame is not None
-            )
-            image_refs: list[str] = []
-            if any(
-                value == ""
-                for value in (args.first_frame, args.last_frame, args.subject_image)
-            ):
-                image_refs, _ = await extract_image_inputs(
-                    event.get_messages(),
-                    image_type=Comp.Image,
-                    reply_type=Comp.Reply,
-                    event=event,
-                    limit=2,
-                )
-            if args.subject_image == "":
-                if frame_flags_present:
-                    yield event.plain_result(
-                        "--subject-image 不能与 --first-frame/--last-frame 同时使用"
-                    )
-                    return
-                if image_refs:
-                    subject_image_ref = image_refs.pop(0)
-                    subject_image_trusted = True
-                else:
-                    yield event.plain_result(
-                        "请为 --subject-image 提供图片 URL 或插件数据目录内路径，或附带/引用图片后重试。"
-                    )
-                    return
-            if args.first_frame == "":
-                if image_refs:
-                    first_frame_ref = image_refs.pop(0)
-                    first_frame_trusted = True
-                if not first_frame_ref:
-                    yield event.plain_result(
-                        "请为 --first-frame 提供图片 URL 或插件数据目录内路径，或附带/引用图片后重试。"
-                    )
-                    return
-            if args.last_frame == "":
-                if image_refs:
-                    last_frame_ref = image_refs.pop(0)
-                    last_frame_trusted = True
-                if not last_frame_ref:
-                    yield event.plain_result(
-                        "请为 --last-frame 提供图片 URL 或插件数据目录内路径，或附带/引用图片后重试。"
-                    )
-                    return
-            if args.subject_image is not None and frame_flags_present:
-                yield event.plain_result(
-                    "--subject-image 不能与 --first-frame/--last-frame 同时使用"
-                )
-                return
-
-            # 模型选择：显式 --model 优先；auto 按输入模式选默认设置再实时解析
-            explicit_model = (args.model or "").strip()
-            if explicit_model and explicit_model.lower() != "auto":
-                selected_model, h3 = self._video.resolve_generation_model(
-                    explicit_model, first_frame_ref, last_frame_ref, subject_image_ref
-                )
-            else:
-                if first_frame_ref and last_frame_ref:
-                    setting = self._video_sef_setting or "auto"
-                elif subject_image_ref:
-                    setting = self._video_subject_setting or _SUBJECT_FALLBACK_MODEL
-                else:
-                    setting = self._video_model_setting
-                resolved = await resolve_video_model(
-                    setting, self._proxy or None, self._client.open_platform_region
-                )
-                selected_model, h3 = self._video.resolve_generation_model(
-                    resolved, first_frame_ref, last_frame_ref, subject_image_ref
-                )
-            if not args.no_wait and args.poll_interval is not None and args.poll_interval <= 0:
-                raise DirectCommandError("--poll-interval 必须为正整数秒")
-            if h3:
-                h3.parameters(
-                    selected_model,
-                    duration=args.duration,
-                    resolution=args.resolution,
-                    ratio=args.ratio,
-                    has_frame=bool(first_frame_ref or last_frame_ref),
-                    has_reference=bool(
-                        args.reference_images or args.reference_videos or args.reference_audios
-                    ),
-                )
-            elif any(value is not None for value in (args.duration, args.resolution, args.ratio)):
-                raise DirectCommandError("duration、resolution 和 ratio 仅支持 H3 视频模型")
-            first_frame = (
-                await resolve_image(
-                    first_frame_ref,
-                    data_dir=None if first_frame_trusted else str(self._plugin_data_dir),
-                    allow_trusted_local_path=first_frame_trusted,
-                    extra_allowed_dirs=self._extra_dirs,
-                )
-                if first_frame_ref
-                else None
-            )
-            last_frame = (
-                await resolve_image(
-                    last_frame_ref,
-                    data_dir=None if last_frame_trusted else str(self._plugin_data_dir),
-                    allow_trusted_local_path=last_frame_trusted,
-                    extra_allowed_dirs=self._extra_dirs,
-                )
-                if last_frame_ref
-                else None
-            )
-            subject_reference = (
-                [
-                    {
-                        "type": "character",
-                        "image": [
-                            await resolve_image(
-                                subject_image_ref,
-                                data_dir=None
-                                if subject_image_trusted
-                                else str(self._plugin_data_dir),
-                                allow_trusted_local_path=subject_image_trusted,
-                                extra_allowed_dirs=self._extra_dirs,
-                            )
-                        ],
-                    }
-                ]
-                if subject_image_ref
-                else None
-            )
-            reference_images = [
-                await resolve_image(
-                    ref,
-                    data_dir=str(self._plugin_data_dir),
-                    extra_allowed_dirs=self._extra_dirs,
-                )
-                for ref in (args.reference_images or ())
-            ] or None
-        except Exception as e:
-            yield event.plain_result(f"视频生成失败: {e}")
-            return
-
-        results = self._video_results(
-            event, args, selected_model, first_frame, last_frame,
-            subject_reference, reference_images,
-        )
-        if args.no_wait:
-            with self._media_operation():
-                async with aclosing(results):
-                    reply = await anext(results)
-            yield reply
-        elif self._start_media_command(event, results):
-            yield event.plain_result("视频已转入后台生成，完成后会发到本会话。")
-
-    async def _video_results(
-        self,
-        event: AstrMessageEvent,
-        args: VideoCommandArgs,
-        selected_model: str,
-        first_frame: str | None,
-        last_frame: str | None,
-        subject_reference: list[dict] | None,
-        reference_images: list[str] | None = None,
-    ):
-        try:
-            result = await self._video.generate(
-                prompt=args.prompt,
-                model=selected_model,
-                first_frame_image=first_frame,
-                last_frame_image=last_frame,
-                subject_reference=subject_reference,
-                reference_images=reference_images,
-                reference_videos=list(args.reference_videos) or None,
-                reference_audios=list(args.reference_audios) or None,
-                duration=args.duration,
-                ratio=args.ratio,
-                resolution=args.resolution,
-                callback_url=args.callback_url,
-            )
-            task_id = result.get("task_id", "")
-            if not task_id:
-                yield event.plain_result("视频任务提交失败：未返回任务 ID。")
-                return
-            model_label = selected_model or '""'
-            task_info = f"task_id={task_id}，model={model_label}"
-            if args.no_wait:
-                yield event.plain_result(
-                    f"视频任务已提交。{task_info}，可稍后查询生成结果。"
-                )
-                return
-
-            try:
-                final, saved = await wait_and_download_video(
-                    self._video,
-                    task_id,
-                    model=selected_model,
-                    poll_interval=args.poll_interval or self._video_poll_interval,
-                    timeout=self._video_timeout,
-                    cache_dir=str(self._cache_dir),
-                )
-            except TimeoutError:
-                yield event.plain_result(
-                    f"视频生成超时。{task_info}，可用 LLM 工具 minimax_video_task_wait 继续等待。"
-                )
-                return
-            if saved:
-                if event.get_platform_name() == "webchat":
-                    yield event.chain_result(
-                        [Comp.File(name=Path(saved).name, file=saved)]
-                    )
-                else:
-                    yield event.chain_result([Video(file=saved)])
-            elif url := final.get("video_url"):
-                if event.get_platform_name() == "webchat":
-                    yield event.plain_result(f"视频下载失败，可直接访问：\n{url}")
-                else:
-                    yield event.chain_result([Video(file=url)])
-            elif final.get("file_id"):
-                yield event.plain_result("视频生成完成，但下载失败，无法直接发送视频。")
-            else:
-                yield event.plain_result("视频生成完成，但未返回可下载文件。")
-        except MiniMaxError as e:
-            yield event.plain_result(friendly_message(e))
-        except Exception as e:
-            logger.error(f"[minimax] 视频生成失败: {e}")
-            yield event.plain_result(f"视频生成失败: {e}")
-
-    # ------------------------------------------------------------------
-    # 搜索与额度指令
-    # ------------------------------------------------------------------
-
-    @filter.command("minimax_search")
-    async def minimax_search(self, event: AstrMessageEvent, *, query: str = ""):
-        """MiniMax 联网搜索。用法: /minimax_search <查询>"""
-        query = _command_tail(event, query)
-        if not query:
-            yield event.plain_result(
-                "用法: /minimax_search <查询>。例如: /minimax_search 今天天气"
-            )
-            return
-        try:
-            result = await self._search.query(query)
-        except MiniMaxError as e:
-            yield event.plain_result(friendly_message(e))
-            return
-        except Exception as e:
-            logger.error(f"[minimax] 搜索失败: {e}")
-            yield event.plain_result(f"搜索失败: {e}")
-            return
-
-        items = result.get("organic", result.get("data", result.get("results", [])))
-        if not items:
-            yield event.plain_result("未找到相关结果。")
-            return
-
-        lines = ["搜索结果:"]
-        for i, item in enumerate(items[:5], 1):
-            if isinstance(item, dict):
-                title = _clean_display_text(item.get("title"), limit=80) or f"结果 {i}"
-                url = _clean_display_text(item.get("url") or item.get("link"))
-                snippet = _clean_display_text(
-                    item.get("snippet")
-                    or item.get("summary")
-                    or item.get("content")
-                    or item.get("description"),
-                    limit=180,
-                )
-                lines.append(f"\n{i}. **{title}**")
-                if url:
-                    lines.append(f"   {url}")
-                if snippet:
-                    lines.append(f"   {snippet[:200]}")
-        yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("minimax_quota")

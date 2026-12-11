@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import logging
 import os
@@ -17,6 +18,7 @@ import sys
 import types
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any, Generic
 
 PLUGIN_PARENT = Path(__file__).resolve().parents[2]
 if str(PLUGIN_PARENT) not in sys.path:
@@ -29,6 +31,14 @@ if ASTRBOT_SRC.is_dir() and str(ASTRBOT_SRC) not in sys.path:
 _PREVIOUS_ASTRBOT_ROOT = os.environ.get("ASTRBOT_ROOT")
 _TEST_ROOT = TemporaryDirectory(prefix="astrbot-minimax-tests-")
 os.environ["ASTRBOT_ROOT"] = _TEST_ROOT.name
+
+# 离线测试不读取系统代理：本机代理变量可能含 httpx 无法解析的值（如 IPv6 写法），
+# 且测试不应发起任何真实网络请求。会话结束恢复原值。
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+)
+_PREVIOUS_PROXY_ENV = {key: os.environ.pop(key) for key in _PROXY_ENV_KEYS if key in os.environ}
 
 
 def _ensure_astrbot_api_logger() -> None:
@@ -58,7 +68,104 @@ def _ensure_astrbot_api_logger() -> None:
     sys.modules["astrbot"].api = api
 
 
+def _load_real_tool_module() -> bool:
+    """优先加载真实 FunctionTool：core 包初始化依赖 opentelemetry 等运行期包，
+    离线缺失时以最小桩替代 astrbot.core 与消息组件，工具基类本身仍来自真实源码。"""
+    try:
+        importlib.import_module("astrbot.core.agent.tool")
+        return True
+    except Exception:
+        pass
+    if "astrbot.core" not in sys.modules:
+        core = types.ModuleType("astrbot.core")
+        core.__path__ = [str(ASTRBOT_SRC / "astrbot" / "core")]
+        core.astrbot_config = types.SimpleNamespace()
+        core.file_token_service = types.SimpleNamespace()
+        core.logger = logging.getLogger("astrbot")
+        sys.modules["astrbot.core"] = core
+        sys.modules["astrbot"].core = core
+    if "astrbot.core.message.components" not in sys.modules:
+        components = types.ModuleType("astrbot.core.message.components")
+        for name in ("At", "AtAll", "BaseMessageComponent", "Image", "Json", "Plain"):
+            setattr(components, name, type(name, (), {}))
+        sys.modules["astrbot.core.message.components"] = components
+    try:
+        importlib.import_module("astrbot.core.agent.tool")
+        return True
+    except Exception:
+        return False
+
+
+def _ensure_function_tool() -> None:
+    """确保 `from astrbot.api import FunctionTool` 与工具模块的运行上下文导入可用。"""
+    real = _load_real_tool_module()
+    if real:
+        tool_mod = sys.modules["astrbot.core.agent.tool"]
+        FunctionTool = tool_mod.FunctionTool
+        ToolExecResult = tool_mod.ToolExecResult
+        try:
+            ContextWrapper = importlib.import_module(
+                "astrbot.core.agent.run_context"
+            ).ContextWrapper
+        except Exception:
+            ContextWrapper = None
+    else:
+        from pydantic import Field
+        from pydantic.dataclasses import dataclass
+
+        @dataclass
+        class FunctionTool:  # 与 astrbot.core.agent.tool.FunctionTool 字段对齐的最小桩
+            name: str = ""
+            description: str = ""
+            parameters: dict[str, Any] = Field(default_factory=dict)
+            handler: Any = None
+            handler_module_path: str | None = None
+            active: bool = True
+            is_background_task: bool = False
+            execution_timeout: float | None = None
+
+            async def call(self, context: Any, **kwargs: Any) -> str:
+                raise NotImplementedError
+
+        ToolExecResult = str
+        ContextWrapper = None
+        tool_mod = types.ModuleType("astrbot.core.agent.tool")
+        tool_mod.FunctionTool = FunctionTool
+        tool_mod.ToolExecResult = ToolExecResult
+        tool_mod.ToolSet = list
+        tool_mod.TContext = Any
+        sys.modules["astrbot.core.agent.tool"] = tool_mod
+
+    if ContextWrapper is None:
+        from typing import TypeVar
+
+        ContextWrapper = Generic[TypeVar("TContext")]
+        run_context = types.ModuleType("astrbot.core.agent.run_context")
+        run_context.ContextWrapper = ContextWrapper
+        sys.modules["astrbot.core.agent.run_context"] = run_context
+
+    try:
+        AstrAgentContext = importlib.import_module(
+            "astrbot.core.astr_agent_context"
+        ).AstrAgentContext
+    except Exception:
+        AstrAgentContext = type("AstrAgentContext", (), {})
+        agent_context = types.ModuleType("astrbot.core.astr_agent_context")
+        agent_context.AstrAgentContext = AstrAgentContext
+        sys.modules["astrbot.core.astr_agent_context"] = agent_context
+
+    api = sys.modules.get("astrbot.api")
+    if api is None:
+        api = types.ModuleType("astrbot.api")
+        api.logger = logging.getLogger("astrbot")
+        sys.modules["astrbot.api"] = api
+        sys.modules["astrbot"].api = api
+    api.FunctionTool = FunctionTool
+    api.ToolExecResult = ToolExecResult
+
+
 _ensure_astrbot_api_logger()
+_ensure_function_tool()
 
 
 def pytest_sessionfinish() -> None:
@@ -67,4 +174,5 @@ def pytest_sessionfinish() -> None:
         os.environ.pop("ASTRBOT_ROOT", None)
     else:
         os.environ["ASTRBOT_ROOT"] = _PREVIOUS_ASTRBOT_ROOT
+    os.environ.update(_PREVIOUS_PROXY_ENV)
     _TEST_ROOT.cleanup()

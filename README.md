@@ -1,6 +1,6 @@
 # astrbot_plugin_minimax_provider
 
-**MiniMax 统一账号接入插件** —— 用一个 MiniMax 账号登录态，驱动 AstrBot 的对话、生图、视频生成、联网搜索、额度查询与签到积分。
+**MiniMax 统一账号接入插件** —— 用一个 MiniMax 账号登录态，驱动 AstrBot 的对话、生图/改图、视频/改视频、联网搜索、额度查询与签到积分。生图、改图、视频、改视频、联网搜索、额度查询**全部以 LLM 工具提供**，群友直接对话即可触发，无需记忆指令。
 
 适配 **AstrBot ≥ 4.30.0**。模型目录**在线自动发现**，官方上新模型无需升级插件即可使用；全部网络请求**可选走代理**；凭据**加密落盘**。
 
@@ -14,9 +14,9 @@
 |------|------|
 | 🔐 OAuth 设备码登录 | RFC 8628 设备码 + PKCE，浏览器授权即可登录 MiniMax 账号（国内站 / 国际站），令牌自动刷新 |
 | 💬 对话供应商 | 注册 `minimax_account` 供应商类型（Anthropic Messages 兼容通道），登录后自动写入「模型供应商」页，聊天模型目录实时取自官方接口 |
-| 🎨 生图 | H3 Image 系列（文生图 / 图生图 / 主体参考 / 多参考图）与 image-01 系列，自动保存并发送到聊天 |
-| 🎬 视频生成 | H3 系列（文生视频 / 首帧 / 首尾帧 / 多模态参考）、Hailuo 系列、S2V-01 主体参考；后台轮询，完成后自动下载发送 |
-| 🔍 联网搜索 | MiniMax Coding Plan 搜索接口，LLM 工具与直接指令双入口 |
+| 🎨 生图 / 改图 | H3 Image 系列（文生图 / 参考图编辑 / 主体参考 / 多参考图）与 image-01 系列，LLM 工具调用，自动保存并发送到聊天 |
+| 🎬 视频 / 改视频 | H3 系列（文生视频 / 首帧 / 首尾帧 / 参考媒体编辑）、Hailuo 系列、S2V-01 主体参考；LLM 工具调用，后台轮询，完成后自动下载发送 |
+| 🔍 联网搜索 | MiniMax Coding Plan 搜索接口，LLM 工具入口，模型在对话中自主调用 |
 | 💰 额度查询 | 账号积分池 / 订阅套餐余量 / 开放平台 Key 余额，多 Key 池按剩余额度自动轮换 |
 | 📅 签到积分 | 手动签到 + 可选每日自动签到（按天幂等，不会重复叠加） |
 | 🧠 推理档位 | `default / low / medium / high / xhigh / max` 六档思考深度，指令实时切换 |
@@ -82,7 +82,7 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 
 ## ⌨️ 指令表
 
-管理指令仅**管理员**可用；生成/搜索指令全员可用。指令前缀跟随 AstrBot 配置（默认 `/`）。
+以下指令均为**管理员专用**，只负责账号与设置管理；生图、改图、视频、改视频、联网搜索由 **LLM 工具**承担（见下节），全员直接对话即可触发。指令前缀跟随 AstrBot 配置（默认 `/`）。
 
 | 指令 | 权限 | 说明 |
 |------|------|------|
@@ -95,72 +95,42 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 | `/minimax_models` | 管理员 | 在线模型目录总览（聊天 + 图片 + 视频，含来源与缓存状态） |
 | `/minimax_image_model [auto\|list\|refresh\|模型ID]` | 管理员 | 查看/切换/刷新图片模型；空参显示目录与当前设置 |
 | `/minimax_video_model [auto\|list\|refresh\|模型ID]` | 管理员 | 查看/切换/刷新视频模型；空参显示目录与当前设置 |
-| `/minimax_image <描述> [旗标]` | 全员 | 生成图片并发送（旗标见下） |
-| `/minimax_video <描述> [旗标]` | 全员 | 生成视频，后台完成后自动发送（旗标见下） |
-| `/minimax_search <关键词>` | 全员 | MiniMax 联网搜索，返回前 5 条结果 |
 
-### 生图旗标 `/minimax_image`
+**媒体输入支持**：LLM 工具的图片参数接受聊天图片 URL、插件数据目录与（可选，`allow_astrbot_temp_dir`）AstrBot 临时目录中的本地文件；视频/音频参考接受 URL 或 `mm_file://` 文件 ID。
 
-```
-/minimax_image 一只在樱花树下打盹的猫 --area 2K --aspect-ratio 16:9
-/minimax_image 把这张图改成水彩风格 --subject-ref        ← 空值旗标：自动取本条消息里的图片
-/minimax_image 参考这两张图的构图 --reference-image <图1> --reference-image <图2>
-```
-
-| 旗标 | 说明 |
-|------|------|
-| `--model <ID>` | 指定模型；`auto` 或省略走配置默认（在线最新） |
-| `--area <1K\|2K\|4K>` | H3 面积档位；未指定时用配置 `image_area`（默认 2K） |
-| `--resolution <档位>` / `--width` `--height` | 分辨率/宽高（image-01 宽高须 512–2048 且为 8 的倍数） |
-| `--aspect-ratio <比例>` | 宽高比，如 16:9、9:16、1:1、21:9 |
-| `--n <数量>` | 生成张数（H3 最多 10，其他最多 9） |
-| `--subject-ref [图片]` | 主体参考；空值自动取消息图片（与 `--reference-image` 互斥） |
-| `--reference-image <图片>` | 参考图，可重复多次（H3） |
-| `--size <auto\|宽x高>` / `--seed` | H3 尺寸 / image-01 随机种子 |
-| `--response-format <url\|base64>` | 返回形式，默认 url |
-| `--prompt-optimizer` / `--aigc-watermark` | 提示词优化 / AIGC 水印开关 |
-
-图片引用支持：消息内图片、聊天图片 URL、插件数据目录与（可选）AstrBot 临时目录中的文件。
-
-### 视频旗标 `/minimax_video`
-
-```
-/minimax_video 海浪拍打礁石，电影感 --duration 6 --resolution 1080P
-/minimax_video 让这张图动起来 --first-frame            ← 空值旗标：自动取消息图片
-/minimax_video 从图1过渡到图2 --first-frame <图1> --last-frame <图2>
-/minimax_video 这只猫在跳舞 --subject-image <猫图>      ← S2V-01 主体参考
-/minimax_video 一段延时摄影 --no-wait                   ← 只提交任务，稍后用 LLM 工具取结果
-```
-
-| 旗标 | 说明 |
-|------|------|
-| `--model <ID>` | 指定模型；省略按场景自动选择（见下） |
-| `--first-frame [图片]` / `--last-frame [图片]` | 首帧 / 尾帧；空值自动取消息图片（最多 2 张） |
-| `--subject-image [图片]` | 主体参考图（与首尾帧互斥），默认走 S2V-01 |
-| `--duration <秒>` / `--resolution` / `--ratio` | 时长 / 分辨率 / 画面比例（H3 参数） |
-| `--poll-interval <秒>` | 本次任务的轮询间隔 |
-| `--callback-url <URL>` | 云端回调地址（可选） |
-| `--no-wait`（`--async`） | 只提交不等待，返回 task_id，之后用 LLM 工具查询/下载 |
-
-**模型自动选择**：首帧+尾帧 → `video_sef_model`（留空跟随视频目录最新 H3）；主体参考 → `video_subject_model`（留空 S2V-01）；其他 → `video_model`（默认 auto 在线最新）。
+**视频模型自动选择**：首帧+尾帧 → `video_sef_model`（留空跟随视频目录最新 H3）；主体参考 → `video_subject_model`（留空 S2V-01）；其他 → `video_model`（默认 auto 在线最新）。
 
 ---
 
 ## 🤖 LLM 工具
 
-插件向 AstrBot 注册 7 个 FunctionTool，LLM 可在对话中自主调用（工具调用同样受代理与凭据管理约束）：
+插件按 AstrBot 官方推荐方式（`@dataclass` FunctionTool + `context.add_llm_tools`）注册 **9 个 LLM 工具**，LLM 可在对话中自主调用（工具调用同样受代理与凭据管理约束）：
 
 | 工具名 | 功能 |
 |--------|------|
-| `minimax_generate_image` | 生成图片（文生图/图生图/参考图），自动保存发送 |
-| `minimax_generate_video` | 提交视频生成；默认后台等待完成后发送，`noWait=true` 只返回 task_id |
+| `minimax_generate_image` | 文生图/参考图生成，自动保存发送；未指定尺寸时套用 `image_area`/`image_aspect_ratio` 配置 |
+| `minimax_edit_image` | **改图**：H3 图片模型编辑 1–16 张参考图（`prompt` + `referenceImages` 必填），强制开启提示词优化 |
+| `minimax_generate_video` | 文生视频/图生视频（首帧/首尾帧/主体参考）；默认后台等待完成后发送，`noWait=true` 只返回 task_id |
+| `minimax_edit_video` | **改视频**：H3 视频模型按提示词改造参考视频/图片（`referenceVideos` ≤3 或 `referenceImages` ≤9 至少其一，可配 `referenceAudios` ≤3） |
 | `minimax_video_task_get` | 查询视频任务状态 |
 | `minimax_video_task_wait` | 等待视频任务完成（可续等超时任务） |
 | `minimax_video_download` | 下载已完成的视频并发送 |
 | `minimax_web_search` | MiniMax 联网搜索 |
 | `minimax_check_quota` | 查询 Key 池额度与账号余额 |
 
-视频生成属于**后台媒体任务**：插件通过 AstrBot 后台任务注册表跟踪，会话停止信号可中断等待；插件重载/停用时所有在途任务安全取消，不会泄漏连接。
+改图需要 H3 图片模型（`MiniMax-H3-Image` / `MiniMax-H3-Image-Highspeed`），改视频需要 H3 视频模型（如 `MiniMax-H3`）；默认模型不满足时工具会返回中文提示，管理员用 `/minimax_image_model`、`/minimax_video_model` 切换即可。
+
+对话示例（全员可用，无需指令）：
+
+```
+画一只在樱花树下打盹的猫
+把这张图改成水彩风格          ← 附图片，LLM 自动调用 minimax_edit_image
+让这张图动起来                ← 附图片，LLM 自动调用 minimax_generate_video
+把这段视频改成吉卜力画风      ← 附视频链接，LLM 自动调用 minimax_edit_video
+搜一下 MiniMax 最近的新闻     ← LLM 自动调用 minimax_web_search
+```
+
+生图/改图/视频/改视频/等待下载属于**后台媒体任务**：插件通过 AstrBot 后台任务机制跟踪，会话停止信号可中断等待；插件重载/停用时所有在途任务安全取消，不会泄漏连接。
 
 ---
 
@@ -185,8 +155,8 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 | `video_model` | string | `auto` | 视频模型：`auto` 在线最新（按区域过滤），或固定 ID |
 | `video_sef_model` | string | 空 | 首尾帧默认模型；留空跟随 video_model 解析结果 |
 | `video_subject_model` | string | 空 | 主体参考默认模型；留空 S2V-01 |
-| `image_area` | string | `2K` | 直接指令生图默认面积档位（`1K/2K/4K`，仅 H3） |
-| `image_aspect_ratio` | string | 空 | 直接指令生图默认宽高比；留空由模型决定 |
+| `image_area` | string | `2K` | LLM 生图/改图工具未指定尺寸时的默认面积档位（`1K/2K/4K`，仅 H3） |
+| `image_aspect_ratio` | string | 空 | LLM 生图/改图工具未指定比例时的默认宽高比；留空由模型决定 |
 
 ---
 
@@ -246,7 +216,7 @@ https://github.com/sdfsfsk/astrbot_plugin_minimax_provider
 |------|------|
 | 登录链接打不开 / 授权超时 | 检查网络或配置 `proxy`；设备码 10 分钟内有效，过期重新 `/minimax_login` |
 | 提示重新登录 | 刷新令牌失效（改密/吊销），重新 `/minimax_login` 即可 |
-| 生图报 resolution 不支持 | image-01 系列不支持面积档位，去掉 `--area/--resolution` 或改用 H3 模型 |
+| 生图报 resolution 不支持 | image-01 系列不支持面积档位，让 LLM 不传 area/resolution，或用 `/minimax_image_model` 切到 H3 模型 |
 | 视频等待超时 | 任务仍在云端继续，用 LLM 工具 `minimax_video_task_wait` / `minimax_video_download` 续等取件，或调大 `video_timeout` |
 | 供应商页没有模型 | 确认已登录或已填 Key；点「获取模型列表」触发在线目录刷新 |
 | 目录显示 stale/builtin | 官方接口/文档页暂时不可达（可配代理），恢复后自动回到 official |
@@ -262,7 +232,7 @@ python -m pytest astrbot_plugin_minimax_provider/tests -q
 python -m compileall astrbot_plugin_minimax_provider
 ```
 
-测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、指令旗标解析等（117 项）。
+测试覆盖：OAuth 协议、模型目录解析与 TTL 回退、媒体模型发现、改图/改视频工具与默认面积/比例注入、九工具注册一致性等（122 项）。
 
 ## 📄 许可证与致谢
 

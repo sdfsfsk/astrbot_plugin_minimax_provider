@@ -1,5 +1,5 @@
 # Adapted from piexian/astrbot_plugin_mmx_cli_tool (AGPL-3.0).
-"""MiniMax 视频生成 FunctionTool。"""
+"""MiniMax 视频生成与编辑 FunctionTool。"""
 
 from __future__ import annotations
 
@@ -50,7 +50,8 @@ class GenerateVideoTool(BackgroundMediaTool):
             operation=operation,
             name="minimax_generate_video",
             description=(
-                "Generate a video using MiniMax AI.\n"
+                "Generate a video using MiniMax AI (文生视频/图生视频).\n"
+                "To edit or transform videos/images the user provides, use minimax_edit_video instead.\n"
                 "In chat, generation and download run in the background by default. Do not resubmit after acknowledgment.\n"
                 "Modes:\n"
                 "  T2V: text prompt only\n"
@@ -264,3 +265,175 @@ async def wait_and_download_video(
         logger.warning(f"[minimax] 视频下载到本地失败，仅返回远程信息: {exc}")
         saved = None
     return final, saved
+
+
+@dataclass
+class EditVideoTool(BackgroundMediaTool):
+    """LLM 工具：H3 参考媒体视频编辑（改视频）。"""
+
+    def __init__(
+        self,
+        api: VideoAPI,
+        poll_interval: int = 5,
+        video_timeout: int = 600,
+        data_dir: str = ".",
+        cache_dir: str | None = None,
+        extra_allowed_dirs: list[str] | None = None,
+        *,
+        operation: MediaOperation,
+    ):
+        super().__init__(
+            operation=operation,
+            name="minimax_edit_video",
+            description=(
+                "Edit or transform existing videos/images with MiniMax H3 video models (改视频): "
+                "restyle, extend or re-compose reference videos and images according to the prompt. "
+                "Use this whenever the user provides videos or images to edit, instead of minimax_generate_video. "
+                "Requires an H3 video model (e.g. MiniMax-H3); omit model to use the configured default. "
+                "In chat, generation and download run in the background by default. Do not resubmit after acknowledgment."
+            ),
+            parameters=object_parameters(
+                {
+                    "prompt": string_param(
+                        "Edit instruction describing the desired video, in English or Chinese"
+                    ),
+                    "referenceVideos": array_param(
+                        "Videos to edit (URL or mm_file:// ID). Up to 3. Provide referenceVideos or referenceImages.",
+                        string_param("Video URL or mm_file:// ID."),
+                    ),
+                    "referenceImages": array_param(
+                        "Reference images to edit/animate (URL, plugin-data path, or AstrBot temp path). Up to 9.",
+                        string_param("Image URL or local path."),
+                    ),
+                    "referenceAudios": array_param(
+                        "Reference audios (URL or mm_file:// ID). Up to 3. Requires a reference image or video.",
+                        string_param("Audio URL or mm_file:// ID."),
+                    ),
+                    "model": string_param(
+                        "H3 video model override; omit for the configured default_video_model."
+                    ),
+                    "duration": integer_param(
+                        "H3 duration in whole seconds: 5-15 for Max/Max-Turbo, otherwise 4-15."
+                    ),
+                    "resolution": string_param(
+                        "H3 output resolution: 480P, 768P or 2K, depending on the model and region."
+                    ),
+                    "ratio": string_param(
+                        "H3 aspect ratio: adaptive, 21:9, 16:9, 4:3, 1:1, 3:4, 9:16."
+                    ),
+                    "callbackUrl": string_param(
+                        "Webhook URL for completion notification"
+                    ),
+                    "noWait": boolean_param(
+                        "Return the MiniMax task_id immediately. Pass it and the returned model to minimax_video_task_wait to finish later."
+                    ),
+                    "pollInterval": integer_param(
+                        "Polling interval in seconds when waiting."
+                    ),
+                },
+                required=["prompt"],
+            ),
+        )
+        self._api = api
+        self._poll_interval = poll_interval
+        self._video_timeout = video_timeout
+        self._data_dir = data_dir
+        self._cache_dir = cache_dir or data_dir
+        self._extra_allowed_dirs = extra_allowed_dirs
+
+    async def _run(self, **kwargs) -> ToolExecResult:
+        prompt = kwargs.get("prompt", "")
+        if not prompt:
+            return tool_result(
+                _hint_json(
+                    "缺少 prompt 参数",
+                    "prompt 为必需参数，请描述想要的改视频效果",
+                    {
+                        "prompt": "把这段视频改成水彩动画风格",
+                        "referenceVideos": ["https://example.com/clip.mp4"],
+                    },
+                )
+            )
+        reference_videos = kwargs.get("referenceVideos")
+        reference_images = kwargs.get("referenceImages")
+        if not reference_videos and not reference_images:
+            return tool_result(
+                _hint_json(
+                    "缺少参考媒体",
+                    "改视频需要至少一个 referenceVideos 或 referenceImages",
+                    {
+                        "prompt": "把这段视频改成水彩动画风格",
+                        "referenceVideos": ["https://example.com/clip.mp4"],
+                    },
+                )
+            )
+        no_wait = kwargs.get("noWait", False)
+        if not isinstance(no_wait, bool):
+            return tool_result(_hint_json("noWait 必须为布尔值", "只提交时传 true，否则省略或传 false"))
+        poll_interval = kwargs.get("pollInterval") or self._poll_interval
+
+        try:
+            reference_audios = kwargs.get("referenceAudios")
+            validate_reference_media(reference_images, reference_videos, reference_audios)
+            selected_model, h3 = self._api.resolve_generation_model(
+                kwargs.get("model"), None, None, None
+            )
+            if h3 is None:
+                return tool_result(
+                    _hint_json(
+                        f"当前视频模型 {selected_model or '(未设置)'} 不支持参考媒体编辑",
+                        "改视频需要 H3 视频模型（如 MiniMax-H3）：请指定 model，"
+                        "或用 /minimax_video_model 切换默认模型",
+                    )
+                )
+            if reference_images:
+                reference_images = [
+                    await resolve_image(
+                        p,
+                        data_dir=self._data_dir,
+                        extra_allowed_dirs=self._extra_allowed_dirs,
+                    )
+                    for p in reference_images
+                ]
+            result = await self._api.generate(
+                prompt=prompt,
+                model=selected_model,
+                reference_images=reference_images,
+                reference_videos=reference_videos,
+                reference_audios=reference_audios,
+                duration=kwargs.get("duration"),
+                ratio=kwargs.get("ratio"),
+                resolution=kwargs.get("resolution"),
+                callback_url=kwargs.get("callbackUrl"),
+            )
+        except VideoInputError as exc:
+            return tool_result(json.dumps(exc.payload, ensure_ascii=False))
+        except Exception as e:
+            logger.error(f"[minimax] 视频编辑失败: {e}")
+            return tool_result(
+                json.dumps(
+                    {"ok": False, "error": f"视频编辑失败: {e}"}, ensure_ascii=False
+                )
+            )
+
+        task_id = result.get("task_id", "")
+        status = result.get("status", "Unknown")
+        if not task_id:
+            return tool_result(_hint_json("未返回视频任务 ID", "请检查任务提交结果"))
+        if no_wait:
+            return tool_result(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "task_id": task_id,
+                        "model": selected_model,
+                        "status": status,
+                        "hint": "用远端 task_id 调用 minimax_video_task_get 查询或 minimax_video_task_wait 等待下载，model 与提交时相同",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return await wait_video_result(
+            self._api, task_id, model=selected_model, poll_interval=poll_interval,
+            timeout=self._video_timeout, cache_dir=self._cache_dir,
+        )
